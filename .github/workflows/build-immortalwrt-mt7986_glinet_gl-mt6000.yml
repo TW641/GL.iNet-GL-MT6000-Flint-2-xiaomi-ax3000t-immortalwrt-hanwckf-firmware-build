@@ -54,19 +54,29 @@ jobs:
 
       - name: Load custom feeds
         run: |
-          [ -e $DIY_P1_SH ] && chmod +x $DIY_P1_SH && ./$DIY_P1_SH
           cd openwrt
+          [ -e "$GITHUB_WORKSPACE/$DIY_P1_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH" && "$GITHUB_WORKSPACE/$DIY_P1_SH"
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Load custom config
         run: |
           [ -e files ] && mv files openwrt/files
-          [ -e $DIY_P2_SH ] && chmod +x $DIY_P2_SH && ./$DIY_P2_SH
           
           cd openwrt
-          [ -e $GITHUB_WORKSPACE/$CONFIG_FILE ] && cp $GITHUB_WORKSPACE/$CONFIG_FILE .config || touch .config
           
+          # 1. 將 mt_wifi 與 warp 的底層壓縮包指向 7.6.7.2 版本（沿用現有 patches-7673 與 7673 殼）
+          sed -i 's/mt79xx_20250408-705eb4.tar.xz/mt79xx_20231229-4012a0.tar.xz/g' package/mtk/drivers/mt_wifi/Makefile
+          sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
+          
+          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config
+          cp -f defconfig/mt7986-ax6000.config .config
+          [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ] && cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
+          
+          # 3. 執行自訂 diy-part2.sh（放在載入 defconfig 之後，避免設定被覆蓋）
+          [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH" && "$GITHUB_WORKSPACE/$DIY_P2_SH"
+          
+          # 4. 鎖定只編譯 GL-MT6000
           sed -i '/CONFIG_TARGET_mediatek/d' .config
           sed -i '/CONFIG_TARGET_DEVICE/d' .config
           sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
@@ -75,7 +85,35 @@ jobs:
           echo "CONFIG_TARGET_mediatek_mt7986=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986_DEVICE_glinet_gl-mt6000=y" >> .config
           
+          # 5. 將射頻韌體從被限功率的 DEFAULT_FIRMWARE 切回滿血的 20240823
+          sed -i '/CONFIG_MTK_MT_WIFI_MT7986_/d' .config
+          sed -i '/CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986/d' .config
+          
+          echo 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' >> .config
+          echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' >> .config
+          
+          # 6. 展開最終設定
           make defconfig
+          
+          # 7. 【嚴格驗證與逆向追溯報告生成】
+          echo "=== [1/4] 原始碼基準 Commit 追溯 ===" | tee audit_trace.txt
+          git log -n 1 --oneline | tee -a audit_trace.txt
+          
+          echo -e "\n=== [2/4] Makefile 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
+          git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile | tee -a audit_trace.txt
+          
+          echo -e "\n=== [3/4] dl/ 實體壓縮包與射頻韌體檔案搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
+          find dl -maxdepth 2 -type f \( -name "*20231229*" -o -name "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
+          
+          echo -e "\n=== [4/4] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
+          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH" .config | tee -a audit_trace.txt
+          
+          # 8. 【防呆驗證檢查】若任一關鍵檔案或設定未生效，立即報錯中斷編譯
+          [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
+          [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
+          grep -q 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
+          grep -q 'mt79xx_20231229-4012a0.tar.xz' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
+          echo "✅ 所有逆向追溯與防呆驗證全數通過！"
 
       - name: Download package
         id: package
@@ -110,6 +148,7 @@ jobs:
           TARGET_DIR=$(ls -d openwrt/bin/targets/*/* | head -n 1)
           
           cp openwrt/build.log "$TARGET_DIR/build.log"
+          cp openwrt/audit_trace.txt "$TARGET_DIR/audit_trace.txt"
           
           cd "$TARGET_DIR"
           rm -rf packages
@@ -137,7 +176,7 @@ jobs:
           echo "## 🏥 ImmortalWrt - Flint 2 (GL-MT6000)" >> release.txt
           echo "- Source: Hanwckf" >> release.txt
           echo "- Target: MT7986 (eMMC)" >> release.txt
-          echo "- Package: ZIP (Includes Firmware + Log + MD5)" >> release.txt
+          echo "- Package: ZIP (Includes Firmware + Log + MD5 + Audit Trace)" >> release.txt
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: Upload firmware to release
