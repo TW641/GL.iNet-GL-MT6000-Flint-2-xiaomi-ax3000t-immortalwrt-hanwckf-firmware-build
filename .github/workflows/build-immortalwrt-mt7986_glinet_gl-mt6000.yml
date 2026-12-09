@@ -115,6 +115,22 @@ jobs:
           echo -e "\n=== [5/5] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
           grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH" .config | tee -a audit_trace.txt
           
+          echo -e "\n=== [DIFF] 與官方 mt7986-ax6000.config 範本之差異比對 ===" | tee -a audit_trace.txt
+          # 1. 先將你已經做好的 .config 完整移走隔離（物理保護）
+          mv .config .config.custom
+          
+          # 2. 用官方範本生成標準展開檔
+          cp -f defconfig/mt7986-ax6000.config .config
+          make defconfig >/dev/null 2>&1
+          mv .config .config.official
+          
+          # 3. 立刻把你原本的 .config 原封不動還原回來
+          mv .config.custom .config
+          
+          # 4. 進行純唯讀文字比對並清理暫存檔
+          diff -u .config.official .config | grep -E "^[+-]CONFIG_" | tee -a audit_trace.txt || true
+          rm -f .config.official
+
           # 8. 【防呆驗證檢查】若任一關鍵檔案或設定未生效，立即報錯中斷編譯
           [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
           [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
