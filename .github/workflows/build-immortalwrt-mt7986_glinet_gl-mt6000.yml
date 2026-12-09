@@ -69,9 +69,10 @@ jobs:
           sed -i 's/mt79xx_20250408-705eb4.tar.xz/mt79xx_20231229-4012a0.tar.xz/g' package/mtk/drivers/mt_wifi/Makefile
           sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
           
-          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config
+          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（清除殘留 MT7981 干擾）
           cp -f defconfig/mt7986-ax6000.config .config
           [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ] && cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
+          sed -i '/MT7981/d' .config
           
           # 3. 執行自訂 diy-part2.sh（放在載入 defconfig 之後，避免設定被覆蓋）
           [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH" && "$GITHUB_WORKSPACE/$DIY_P2_SH"
@@ -85,33 +86,40 @@ jobs:
           echo "CONFIG_TARGET_mediatek_mt7986=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986_DEVICE_glinet_gl-mt6000=y" >> .config
           
-          # 5. 將射頻韌體從被限功率的 DEFAULT_FIRMWARE 切回滿血的 20240823
+          # 5. 鎖定驅動版本 7673 並將射頻韌體切回滿血的 20240823
+          sed -i '/CONFIG_MTK_MT_WIFI_DRIVER_VERSION_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_MT7986_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986/d' .config
           
+          echo 'CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' >> .config
           
           # 6. 展開最終設定
           make defconfig
           
-          # 7. 【嚴格驗證與逆向追溯報告生成】
-          echo "=== [1/4] 原始碼基準 Commit 追溯 ===" | tee audit_trace.txt
+          # 7. 【嚴格驗證與逆向追溯報告生成（最大化驗證）】
+          echo "=== [1/5] 原始碼基準 Commit 追溯 ===" | tee audit_trace.txt
           git log -n 1 --oneline | tee -a audit_trace.txt
           
-          echo -e "\n=== [2/4] Makefile 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
+          echo -e "\n=== [2/5] Makefile 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
           git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile | tee -a audit_trace.txt
           
-          echo -e "\n=== [3/4] dl/ 實體壓縮包與射頻韌體檔案搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
+          echo -e "\n=== [3/5] Kconfig 射頻韌體定義與實體檔案 MD5 驗證 ===" | tee -a audit_trace.txt
+          grep -C 4 'MTK_MT_WIFI_MT7986_20240823' package/mtk/drivers/mt_wifi/config.in | tee -a audit_trace.txt || true
+          find package/mtk/drivers/mt_wifi -type f -name "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
+          
+          echo -e "\n=== [4/5] dl/ 實體壓縮包與射頻韌體檔案搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
           find dl -maxdepth 2 -type f \( -name "*20231229*" -o -name "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
           
-          echo -e "\n=== [4/4] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
-          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH" .config | tee -a audit_trace.txt
+          echo -e "\n=== [5/5] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
+          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH" .config | tee -a audit_trace.txt
           
           # 8. 【防呆驗證檢查】若任一關鍵檔案或設定未生效，立即報錯中斷編譯
           [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
           [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
           grep -q 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
+          grep -q 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
           grep -q 'mt79xx_20231229-4012a0.tar.xz' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
           echo "✅ 所有逆向追溯與防呆驗證全數通過！"
 
