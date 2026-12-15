@@ -62,13 +62,13 @@ jobs:
       - name: Load custom config
         run: |
           [ -e files ] && mv files openwrt/files
-          
+
           cd openwrt
-          
+
           # 1. 將 mt_wifi 與 warp 的底層壓縮包指向 7.6.7.2 版本（沿用現有 patches-7673 與 7673 殼）
           sed -i 's/mt79xx_20250408-705eb4.tar.xz/mt79xx_20231229-4012a0.tar.xz/g' package/mtk/drivers/mt_wifi/Makefile
           sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
-          
+
           # 1.1 向下移植修復 patches-7673/022-fix-saenguine.patch 以適配 7.6.7.2
           python3 - <<'EOF'
           import re
@@ -157,65 +157,106 @@ jobs:
           p.write_text(new_patch, encoding="utf-8", newline="\n")
           print("✅ 037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch 向下移植修復完成！")
           EOF
-          
-          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（清除殘留 MT7981 干擾）
+
+          # 1.3 向下移植修復 patches-7673/038-fix-rrm-snprintf-read-overflow.patch 以適配 7.6.7.2
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          p = Path("package/mtk/drivers/mt_wifi/patches-7673/038-fix-rrm-snprintf-read-overflow.patch")
+          text = p.read_text(encoding="utf-8")
+
+          old_hunk2 = (
+              "@@ -2649,7 +2649,7 @@ VOID RRM_PeerMeasureReqAction(\n"
+              " \t\tmemcpy(&pBcnReqData->MeasureReqInfo_scan, &MeasureReqInfo, sizeof(MEASURE_REQ_INFO));\n"
+              " \t\tmemcpy(pBcnReqData->Addr1Req, pFr->Hdr.Addr1, 6);\n"
+              " \t\tmemcpy(pBcnReqData->Addr2Req, pFr->Hdr.Addr2, 6);\n"
+              "-\t\tret = snprintf(pBcnReqData->ReqSsid, SsidLen+1, \"%s\", pSsid);\n"
+              "+\t\tret = snprintf(pBcnReqData->ReqSsid, sizeof(pBcnReqData->ReqSsid), \"%.*s\", SsidLen, pSsid);\n"
+              " \t\tif (os_snprintf_error(sizeof(pBcnReqData->ReqSsid), ret)) {\n"
+              " \t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR, \"%s : snprintf error\\n\", __func__);\n"
+              " \t\t\treturn;"
+          )
+          new_hunk2 = (
+              "@@ -2590,7 +2590,7 @@ VOID RRM_PeerMeasureReqAction(\n"
+              " \t\tScanTab = get_scan_tab_by_wdev(pAd, wdev);\n"
+              " \t\tif (!ScanTab)\n"
+              " \t\t\treturn;\n"
+              "-\t\tret = snprintf(ssidbuf, sizeof(ssidbuf), \"%s\", pSsid);\n"
+              "+\t\tret = snprintf(ssidbuf, sizeof(ssidbuf), \"%.*s\", SsidLen, pSsid);\n"
+              " \t\tif (os_snprintf_error(sizeof(ssidbuf), ret)) {\n"
+              " \t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR, \"%s : snprintf error\\n\", __func__);\n"
+              " \t\t\treturn;"
+          )
+
+          assert old_hunk2 in text, "❌ 找不到 038 patch Hunk #2 對應片段"
+          text = text.replace(old_hunk2, new_hunk2, 1)
+          if not text.endswith("\n"):
+              text += "\n"
+
+          p.write_text(text, encoding="utf-8", newline="\n")
+          print("✅ 038-fix-rrm-snprintf-read-overflow.patch 向下移植修復完成！")
+          EOF
+
+          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（不分大小寫清除殘留 mt7981 干擾）
           cp -f defconfig/mt7986-ax6000.config .config
           [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ] && cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
-          sed -i '/MT7981/d' .config
-          
+          sed -i '/mt7981/Id' .config
+
           # 3. 執行自訂 diy-part2.sh（放在載入 defconfig 之後，避免設定被覆蓋）
           [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH" && "$GITHUB_WORKSPACE/$DIY_P2_SH"
-          
+
           # 4. 鎖定只編譯 GL-MT6000
           sed -i '/CONFIG_TARGET_mediatek/d' .config
           sed -i '/CONFIG_TARGET_DEVICE/d' .config
           sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
-          
+
           echo "CONFIG_TARGET_mediatek=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986_DEVICE_glinet_gl-mt6000=y" >> .config
-          
-          # 5. 鎖定驅動版本 7673 並將射頻韌體切回滿血的 20240823
+
+          # 5. 鎖定驅動版本 7673、射頻韌體 20240823，並鎖定 WARP 晶片為 mt7986
           sed -i '/CONFIG_MTK_MT_WIFI_DRIVER_VERSION_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_MT7986_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986/d' .config
-          
+          sed -i '/CONFIG_WARP_CHIPSET/d' .config
+
           echo 'CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' >> .config
-          
+          echo 'CONFIG_WARP_CHIPSET="mt7986"' >> .config
+
           # 6. 展開最終設定
           make defconfig
-          
+
           # 7. 【嚴格驗證與逆向追溯報告生成（最大化驗證）】
           echo "=== [1/5] 原始碼基準 Commit 追溯 ===" | tee audit_trace.txt
           git log -n 1 --oneline | tee -a audit_trace.txt
-          
+
           echo -e "\n=== [2/5] Makefile 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
           git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile | tee -a audit_trace.txt
-          
+
           echo -e "\n=== [3/5] Kconfig 射頻韌體定義與實體檔案 MD5 驗證 ===" | tee -a audit_trace.txt
           grep -C 4 'MTK_MT_WIFI_MT7986_20240823' package/mtk/drivers/mt_wifi/config.in | tee -a audit_trace.txt || true
           find package/mtk/drivers/mt_wifi -type f -name "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
-          
+
           echo -e "\n=== [4/5] dl/ 實體壓縮包與射頻韌體檔案搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
           find dl -maxdepth 2 -type f \( -name "*20231229*" -o -name "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
-          
+
           echo -e "\n=== [5/5] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
-          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH" .config | tee -a audit_trace.txt
-          
+          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|CONFIG_WARP_CHIPSET" .config | tee -a audit_trace.txt
+
           echo -e "\n=== [DIFF] 與官方 mt7986-ax6000.config 範本之差異比對 ===" | tee -a audit_trace.txt
           # 1. 先將你已經做好的 .config 完整移走隔離（物理保護）
           mv .config .config.custom
-          
+
           # 2. 用官方範本生成標準展開檔
           cp -f defconfig/mt7986-ax6000.config .config
           make defconfig >/dev/null 2>&1
           mv .config .config.official
-          
+
           # 3. 立刻把你原本的 .config 原封不動還原回來
           mv .config.custom .config
-          
+
           # 4. 進行純唯讀文字比對並清理暫存檔
           diff -u .config.official .config | grep -E "^[+-]CONFIG_" | tee -a audit_trace.txt || true
           rm -f .config.official
@@ -225,6 +266,8 @@ jobs:
           [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
           grep -q 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
           grep -q 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
+          grep -q '^CONFIG_WARP_CHIPSET="mt7986"$' .config || { echo "❌ 錯誤：WARP_CHIPSET 未鎖定為 mt7986"; exit 1; }
+          ! grep -i '^CONFIG_.*mt7981' .config || { echo "❌ 錯誤：.config 仍有啟用中的 mt7981 設定"; exit 1; }
           grep -q 'mt79xx_20231229-4012a0.tar.xz' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
           echo "✅ 所有逆向追溯與防呆驗證全數通過！"
 
@@ -241,12 +284,12 @@ jobs:
         run: |
           cd openwrt
           echo -e "$(nproc) thread compile"
-          
+
           set -o pipefail
           make -j$(nproc) 2>&1 | tee build.log || make -j1 V=s 2>&1 | tee -a build.log
-          
+
           echo "status=success" >> $GITHUB_OUTPUT
-          
+
           echo "DEVICE_NAME=gl-mt6000" >> $GITHUB_ENV
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
@@ -259,17 +302,17 @@ jobs:
         if: steps.compile.outputs.status == 'success' && !cancelled()
         run: |
           TARGET_DIR=$(ls -d openwrt/bin/targets/*/* | head -n 1)
-          
+
           cp openwrt/build.log "$TARGET_DIR/build.log"
           cp openwrt/audit_trace.txt "$TARGET_DIR/audit_trace.txt"
-          
+
           cd "$TARGET_DIR"
           rm -rf packages
-          
+
           md5sum * > md5sum.txt
-          
+
           zip -r ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}.zip ./*
-          
+
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
@@ -290,7 +333,7 @@ jobs:
             openwrt/audit_trace.txt
             openwrt/build_dir/**/*.rej
           if-no-files-found: ignore
-      
+
       - name: Generate release tag
         id: tag
         if: steps.organize.outputs.status == 'success' && !cancelled()
