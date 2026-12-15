@@ -69,6 +69,65 @@ jobs:
           sed -i 's/mt79xx_20250408-705eb4.tar.xz/mt79xx_20231229-4012a0.tar.xz/g' package/mtk/drivers/mt_wifi/Makefile
           sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
           
+          # 1.5 向下移植修復 patches-7673/022-fix-saenguine.patch 以適配 7.6.7.2
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          p = Path("package/mtk/drivers/mt_wifi/patches-7673/022-fix-saenguine.patch")
+          text = p.read_text(encoding="utf-8")
+
+          # 修復 1：pmf.c（對齊 7.6.7.2 語法，保留 UCHAR Category，僅套用 & 0x7F）
+          old_pmf_pattern = re.compile(
+              r"@@ -908,7 \+908,7 @@ INT PMF_RobustFrameClassify\(\n"
+              r" \t\t\tif \(frame_len < \(octet_idx \+ 1\)\)\n"
+              r" \t\t\t\treturn NORMAL_FRAME;\n"
+              r" ?\n"
+              r"-\t\t\tCategory = \(UCHAR\) \(pHdr->Octet\[\(pHdr->FC\.Order \? 4 : 0\)\]\);\n"
+              r"\+\t\t\tCategory = \(UCHAR\)\(pHdr->Octet\[\(pHdr->FC\.Order \? 4 : 0\)\] & 0x7F\);\n"
+              r" ?\n"
+              r" \t\t\tswitch \(Category\) \{\n"
+              r" \t\t\t/\* Refer to IEEE 802\.11w Table7-24 \*/"
+          )
+          new_pmf = (
+              "@@ -902,7 +902,7 @@ INT PMF_RobustFrameClassify(\n"
+              " \tcase SUBTYPE_ACTION: {\n"
+              " \t\tif  ((IsRx == FALSE)\n"
+              " \t\t\t || (IsRx && (pHdr->FC.Wep == 0))) {\n"
+              "-\t\t\tUCHAR Category = (UCHAR) (pHdr->Octet[(pHdr->FC.Order ? 4 : 0)]);\n"
+              "+\t\t\tUCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);\n"
+              " \n"
+              " \t\t\tswitch (Category) {\n"
+              " \t\t\t/* Refer to IEEE 802.11w Table7-24 */"
+          )
+          text, n1 = old_pmf_pattern.subn(lambda _: new_pmf, text, count=1)
+          assert n1 == 1, "❌ 找不到 pmf.c 對應的 patch 片段"
+
+          # 修復 2：sae.c Hunk #2（向下移植 delete_sae_instance + pSaeIns = NULL）
+          old_sae = (
+              " \t\t} else if (res == SAE_SILENTLY_DISCARDED) {\n"
+              " \t\t\tdelete_sae_instance(pSaeIns);\n"
+              "+\t\t\tpSaeIns = NULL;\n"
+              " \t\t\tgoto unfinished;"
+          )
+          new_sae = (
+              " \t\t} else if (res == SAE_SILENTLY_DISCARDED) {\n"
+              "-\t\t\tsae_set_retransmit_timer(pSaeIns);\n"
+              "+\t\t\tdelete_sae_instance(pSaeIns);\n"
+              "+\t\t\tpSaeIns = NULL;\n"
+              " \t\t\tgoto unfinished;"
+          )
+          assert old_sae in text, "❌ 找不到 sae.c 對應的 patch 片段"
+          text = text.replace(old_sae, new_sae, 1)
+
+          # 修復 3：補齊檔案結尾換行，消除 middle of line 警告
+          if not text.endswith("\n"):
+              text += "\n"
+
+          p.write_text(text, encoding="utf-8", newline="\n")
+          print("✅ 022-fix-saenguine.patch 向下移植修復完成！")
+          EOF
+          
           # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（清除殘留 MT7981 干擾）
           cp -f defconfig/mt7986-ax6000.config .config
           [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ] && cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
@@ -191,6 +250,17 @@ jobs:
           name: ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
+      - name: Upload failure debug logs and .rej files
+        if: failure()
+        uses: actions/upload-artifact@main
+        with:
+          name: debug-failure-${{ github.run_number }}
+          path: |
+            openwrt/build.log
+            openwrt/audit_trace.txt
+            openwrt/build_dir/**/*.rej
+          if-no-files-found: ignore
+      
       - name: Generate release tag
         id: tag
         if: steps.organize.outputs.status == 'success' && !cancelled()
