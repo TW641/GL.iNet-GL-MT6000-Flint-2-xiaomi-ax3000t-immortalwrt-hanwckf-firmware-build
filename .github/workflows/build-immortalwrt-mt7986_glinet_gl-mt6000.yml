@@ -69,7 +69,7 @@ jobs:
           sed -i 's/mt79xx_20250408-705eb4.tar.xz/mt79xx_20231229-4012a0.tar.xz/g' package/mtk/drivers/mt_wifi/Makefile
           sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
           
-          # 1.5 向下移植修復 patches-7673/022-fix-saenguine.patch 以適配 7.6.7.2
+          # 1.1 向下移植修復 patches-7673/022-fix-saenguine.patch 以適配 7.6.7.2
           python3 - <<'EOF'
           import re
           from pathlib import Path
@@ -126,6 +126,36 @@ jobs:
 
           p.write_text(text, encoding="utf-8", newline="\n")
           print("✅ 022-fix-saenguine.patch 向下移植修復完成！")
+          EOF
+
+          # 1.2 向下移植修復 patches-7673/037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch 以適配 7.6.7.2
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          p = Path("package/mtk/drivers/mt_wifi/patches-7673/037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch")
+          text = p.read_text(encoding="utf-8")
+
+          assert "NdisMoveMemory(&ie_list->rsnxe_ie_len, pEid, pEid->Len + 2);" in text, "❌ 037 patch 原始內容與預期不符"
+          assert "NdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);" in text, "❌ 037 patch 目標內容與預期不符"
+
+          new_patch = (
+              "--- a/mt_wifi/embedded/sta/sanity.c\n"
+              "+++ b/mt_wifi/embedded/sta/sanity.c\n"
+              "@@ -375,5 +375,9 @@ BOOLEAN PeerAssocRspSanity(\n"
+              " #endif /* DOT11R_FT_SUPPORT */\n"
+              " \t\t\t/* Copy whole RSNXE context */\n"
+              "-\t\t\tNdisMoveMemory(&ie_list->rsnxe_ie_len, pEid, pEid->Len + 2);\n"
+              "+\t\t\tif ((pEid->Len + 2) <= sizeof(ie_list->rsnxe_ie))\n"
+              "+\t\t\t\tNdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);\n"
+              "+\t\t\telse\n"
+              "+\t\t\t\tMTWF_DBG(NULL, DBG_CAT_CLIENT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
+              "+\t\t\t\t\t\"No enough buffer size for ie_list->rsnxe_ie!\\n\");\n"
+              " \t\t\tie_list->rsnxe_ie_len = pEid->Len + 2;\n"
+              " \t\t\tbreak;\n"
+          )
+
+          p.write_text(new_patch, encoding="utf-8", newline="\n")
+          print("✅ 037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch 向下移植修復完成！")
           EOF
           
           # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（清除殘留 MT7981 干擾）
