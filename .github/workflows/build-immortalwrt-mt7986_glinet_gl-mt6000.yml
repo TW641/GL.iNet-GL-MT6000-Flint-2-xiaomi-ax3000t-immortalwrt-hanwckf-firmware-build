@@ -203,6 +203,77 @@ jobs:
           print("✅ 038-fix-rrm-snprintf-read-overflow.patch 向下移植修復完成！")
           EOF
 
+          # 1.4 驗證並移除 patches-7673/040（該 patch 為將 7.6.7.3 還原回 7.6.7.2 原狀，7.6.7.2 本身已具備目標程式碼）
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          p = Path("package/mtk/drivers/mt_wifi/patches-7673/040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch")
+          assert p.is_file(), "❌ 找不到預期的 040 patch 檔案"
+          text = p.read_text(encoding="utf-8")
+
+          hunk_count = sum(1 for line in text.splitlines() if line.startswith("@@ "))
+          assert hunk_count == 1, f"❌ 040 patch 包含 {hunk_count} 個 hunk（預期僅 1 個），請人工確認"
+          assert "-\t\t\tif (eid_ptr->Len > MAX_LEN_OF_SUPPORTED_CHL || (eid_ptr->Len % 2)) {" in text, "❌ 040 patch 刪除行與預期不符"
+          assert "+\t\t\tif (eid_ptr->Len % 2) {" in text, "❌ 040 patch 新增行與預期不符"
+
+          p.unlink()
+          print("✅ 040-ap_mgmt_assoc patch 已驗證為 7.6.7.3→7.6.7.2 還原修補，已安全移除！")
+          EOF
+
+          # 1.5 向下移植修復 patches-7673/041-fix-cmm_data-header-translated-port-security.patch 以適配 7.6.7.2
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          p = Path("package/mtk/drivers/mt_wifi/patches-7673/041-fix-cmm_data-header-translated-port-security.patch")
+          assert p.is_file(), "❌ 找不到預期的 041 patch 檔案"
+          text = p.read_text(encoding="utf-8")
+
+          hunk_count = sum(1 for line in text.splitlines() if line.startswith("@@ "))
+          assert hunk_count == 1, f"❌ 041 patch 包含 {hunk_count} 個 hunk（預期僅 1 個），請人工確認"
+          assert "pSrcEntry = MacTableLookup(pAd, pRxBlk->Addr2);" in text, "❌ 041 patch 原始內容與預期不符"
+          assert "tr_entry = &tr_ctl->tr_entry[pEntry->wcid];" in text, "❌ 041 patch 目標內容與預期不符"
+
+          marker = "--- a/mt_wifi/embedded/common/cmm_data.c\n"
+          idx = text.find(marker)
+          assert idx != -1, "❌ 找不到 041 patch 的 diff 標頭"
+          header = text[:idx]
+
+          new_diff = (
+              "--- a/mt_wifi/embedded/common/cmm_data.c\n"
+              "+++ b/mt_wifi/embedded/common/cmm_data.c\n"
+              "@@ -6751,5 +6751,26 @@\n"
+              " VOID rx_802_3_data_frm_announce(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *pEntry, RX_BLK *pRxBlk, struct wifi_dev *wdev)\n"
+              " {\n"
+              "+\tBOOLEAN eth_frame = FALSE;\n"
+              "+\tUCHAR *pData = pRxBlk->pData;\n"
+              "+\tUINT data_len = pRxBlk->DataSize;\n"
+              "+\tUCHAR wdev_idx = wdev->wdev_idx;\n"
+              " \tFRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;\n"
+              " \n"
+              "+\tif (pEntry && pEntry->Sst == SST_ASSOC) {\n"
+              "+\t\tstruct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;\n"
+              "+\t\tSTA_TR_ENTRY *tr_entry;\n"
+              "+\n"
+              "+\t\t/*\n"
+              "+\t\t * Header translation reconstructs Addr2 as the frame source, so the old\n"
+              "+\t\t * code used it to look up the source STA. That hash lookup can miss and\n"
+              "+\t\t * duplicates the RX-WCID lookup. pEntry is already the peer selected for\n"
+              "+\t\t * this RX WCID, so use it to keep port security bound to the RX peer.\n"
+              "+\t\t */\n"
+              "+\t\ttr_entry = &tr_ctl->tr_entry[pEntry->wcid];\n"
+              "+\t\tif ((tr_entry->PortSecured != WPA_802_1X_PORT_SECURED) &&\n"
+              "+\t\t\t!RTMPCheckWPAframe(pAd, pEntry, pData, data_len, wdev_idx, eth_frame)) {\n"
+              "+\t\t\tRELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);\n"
+              "+\t\t\treturn;\n"
+              "+\t\t}\n"
+              "+\t}\n"
+              " \tif (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC   &&\t(FC->Type == FC_TYPE_DATA)) {\n"
+          )
+
+          p.write_text(header + new_diff, encoding="utf-8", newline="\n")
+          print("✅ 041-fix-cmm_data-header-translated-port-security.patch 向下移植修復完成！")
+          EOF
+
           # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（不分大小寫清除殘留 MT7981 / mt7981 干擾）
           cp -f defconfig/mt7986-ax6000.config .config
           if [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
@@ -278,6 +349,8 @@ jobs:
           # 8. 【防呆驗證檢查】若任一關鍵檔案或設定未生效，立即報錯中斷編譯
           [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
           [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
+          [ ! -f "package/mtk/drivers/mt_wifi/patches-7673/040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch" ] || { echo "❌ 錯誤：冗餘的 040 patch 尚未移除"; exit 1; }
+          grep -Fqx '@@ -6751,5 +6751,26 @@' package/mtk/drivers/mt_wifi/patches-7673/041-fix-cmm_data-header-translated-port-security.patch || { echo "❌ 錯誤：041 patch 向下移植驗證失敗"; exit 1; }
           [ -n "$(find package/mtk dl -type f -path '*20240823*' -print -quit)" ] || { echo "❌ 錯誤：找不到 20240823 實體射頻韌體檔"; exit 1; }
           grep -q '^CONFIG_MTK_MT_WIFI_MT7986_20240823=y$' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
           grep -q '^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"$' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
@@ -357,11 +430,12 @@ jobs:
         if: steps.organize.outputs.status == 'success' && !cancelled()
         run: |
           echo "release_tag=ImmortalWrt_Flint2_$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
-          touch release.txt
-          echo "## 🏥 ImmortalWrt - Flint 2 (GL-MT6000)" >> release.txt
-          echo "- Source: Hanwckf" >> release.txt
-          echo "- Target: MT7986 (eMMC)" >> release.txt
-          echo "- Package: ZIP (Includes Firmware + Log + MD5 + Audit Trace)" >> release.txt
+          {
+            echo "## 🏥 ImmortalWrt - Flint 2 (GL-MT6000)"
+            echo "- Source: Hanwckf"
+            echo "- Target: MT7986 (eMMC)"
+            echo "- Package: ZIP (Includes Firmware + Log + MD5 + Audit Trace)"
+          } > release.txt
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: Upload firmware to release
