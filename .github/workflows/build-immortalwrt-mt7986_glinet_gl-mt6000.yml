@@ -32,7 +32,7 @@ jobs:
           swap-storage: false
 
       - name: Checkout
-        uses: actions/checkout@main
+        uses: actions/checkout@v4
 
       - name: Initialization environment
         env:
@@ -55,13 +55,18 @@ jobs:
       - name: Load custom feeds
         run: |
           cd openwrt
-          [ -e "$GITHUB_WORKSPACE/$DIY_P1_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH" && "$GITHUB_WORKSPACE/$DIY_P1_SH"
+          if [ -e "$GITHUB_WORKSPACE/$DIY_P1_SH" ]; then
+            chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
+            "$GITHUB_WORKSPACE/$DIY_P1_SH"
+          fi
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Load custom config
         run: |
-          [ -e files ] && mv files openwrt/files
+          if [ -e files ]; then
+            mv files openwrt/files
+          fi
 
           cd openwrt
 
@@ -200,11 +205,16 @@ jobs:
 
           # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（不分大小寫清除殘留 MT7981 / mt7981 干擾）
           cp -f defconfig/mt7986-ax6000.config .config
-          [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ] && cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
+          if [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
+            cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
+          fi
           sed -i '/mt7981/Id' .config
 
           # 3. 執行自訂 diy-part2.sh（放在載入 defconfig 之後，避免設定被覆蓋）
-          [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH" && "$GITHUB_WORKSPACE/$DIY_P2_SH"
+          if [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ]; then
+            chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH"
+            "$GITHUB_WORKSPACE/$DIY_P2_SH"
+          fi
 
           # 4. 鎖定只編譯 GL-MT6000
           sed -i '/CONFIG_TARGET_mediatek/d' .config
@@ -215,16 +225,19 @@ jobs:
           echo "CONFIG_TARGET_mediatek_mt7986=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986_DEVICE_glinet_gl-mt6000=y" >> .config
 
-          # 5. 鎖定驅動版本 7673、WARP 晶片 mt7986 並將射頻韌體切回滿血的 20240823
+          # 5. 鎖定驅動版本 7673、WARP 晶片 mt7986、關閉 MT7981 殘留低記憶體壓縮，並切回滿血 20240823 射頻韌體
           sed -i '/CONFIG_MTK_MT_WIFI_DRIVER_VERSION_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_MT7986_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986/d' .config
           sed -i '/CONFIG_WARP_CHIPSET/d' .config
+          sed -i '/CONFIG_MTK_MEMORY_SHRINK/d' .config
 
           echo 'CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' >> .config
           echo 'CONFIG_WARP_CHIPSET="mt7986"' >> .config
+          echo '# CONFIG_MTK_MEMORY_SHRINK is not set' >> .config
+          echo '# CONFIG_MTK_MEMORY_SHRINK_AGGRESS is not set' >> .config
 
           # 6. 展開最終設定
           make defconfig
@@ -233,18 +246,18 @@ jobs:
           echo "=== [1/5] 原始碼基準 Commit 追溯 ===" | tee audit_trace.txt
           git log -n 1 --oneline | tee -a audit_trace.txt
 
-          echo -e "\n=== [2/5] Makefile 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
-          git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile | tee -a audit_trace.txt
+          echo -e "\n=== [2/5] Makefile 與向下移植 Patch 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
+          git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile package/mtk/drivers/mt_wifi/patches-7673/ | tee -a audit_trace.txt
 
           echo -e "\n=== [3/5] Kconfig 射頻韌體定義與實體檔案 MD5 驗證 ===" | tee -a audit_trace.txt
           grep -C 4 'MTK_MT_WIFI_MT7986_20240823' package/mtk/drivers/mt_wifi/config.in | tee -a audit_trace.txt || true
-          find package/mtk/drivers/mt_wifi -type f -name "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
+          find package/mtk -type f -path "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
 
-          echo -e "\n=== [4/5] dl/ 實體壓縮包與射頻韌體檔案搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
-          find dl -maxdepth 2 -type f \( -name "*20231229*" -o -name "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
+          echo -e "\n=== [4/5] dl/ 實體壓縮包搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
+          find dl -maxdepth 2 -type f \( -name "*20231229*" -o -path "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
 
           echo -e "\n=== [5/5] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
-          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET" .config | tee -a audit_trace.txt
+          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET|MTK_MEMORY_SHRINK" .config | tee -a audit_trace.txt
 
           echo -e "\n=== [DIFF] 與官方 mt7986-ax6000.config 範本之差異比對 ===" | tee -a audit_trace.txt
           # 1. 先將你已經做好的 .config 完整移走隔離（物理保護）
@@ -265,11 +278,15 @@ jobs:
           # 8. 【防呆驗證檢查】若任一關鍵檔案或設定未生效，立即報錯中斷編譯
           [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
           [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
-          grep -q 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
-          grep -q 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
+          [ -n "$(find package/mtk dl -type f -path '*20240823*' -print -quit)" ] || { echo "❌ 錯誤：找不到 20240823 實體射頻韌體檔"; exit 1; }
+          grep -q '^CONFIG_MTK_MT_WIFI_MT7986_20240823=y$' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
+          grep -q '^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"$' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
           grep -q '^CONFIG_WARP_CHIPSET="mt7986"$' .config || { echo "❌ 錯誤：WARP_CHIPSET 未鎖定為 mt7986"; exit 1; }
+          ! grep -q '^CONFIG_MTK_MEMORY_SHRINK=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK 未關閉"; exit 1; }
+          ! grep -q '^CONFIG_MTK_MEMORY_SHRINK_AGGRESS=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK_AGGRESS 未關閉"; exit 1; }
           ! grep -qiE '^CONFIG_.*mt7981' .config || { echo "❌ 錯誤：.config 仍殘留已啟用的 mt7981 設定"; exit 1; }
           grep -q 'mt79xx_20231229-4012a0.tar.xz' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
+          grep -q 'warp_20231229-5f71ec.tar.xz' package/mtk/drivers/warp/Makefile || { echo "❌ 錯誤：warp Makefile 替換失敗"; exit 1; }
           echo "✅ 所有逆向追溯與防呆驗證全數通過！"
 
       - name: Download package
@@ -277,8 +294,8 @@ jobs:
         run: |
           cd openwrt
           make download -j8
-          find dl -size -1024c -exec ls -l {} \;
-          find dl -size -1024c -exec rm -f {} \;
+          find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
 
       - name: Compile the firmware
         id: compile
@@ -310,15 +327,15 @@ jobs:
           cd "$TARGET_DIR"
           rm -rf packages
 
-          md5sum * > md5sum.txt
+          find . -maxdepth 1 -type f ! -name 'md5sum.txt' -printf '%P\0' | sort -z | xargs -0 -r md5sum > md5sum.txt
 
-          zip -r ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}.zip ./*
+          zip -r "ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}.zip" ./*
 
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: Upload firmware directory
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@v4
         if: steps.organize.outputs.status == 'success' && !cancelled()
         with:
           name: ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
@@ -326,7 +343,7 @@ jobs:
 
       - name: Upload failure debug logs and .rej files
         if: failure()
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@v4
         with:
           name: debug-failure-${{ github.run_number }}
           path: |
