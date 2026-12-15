@@ -165,6 +165,7 @@ jobs:
           p = Path("package/mtk/drivers/mt_wifi/patches-7673/038-fix-rrm-snprintf-read-overflow.patch")
           text = p.read_text(encoding="utf-8")
 
+          # 保留 Hunk #1，僅將 Hunk #2 對齊 7.6.7.2 的 ssidbuf 並套用 "%.*s" 修復
           old_hunk2 = (
               "@@ -2649,7 +2649,7 @@ VOID RRM_PeerMeasureReqAction(\n"
               " \t\tmemcpy(&pBcnReqData->MeasureReqInfo_scan, &MeasureReqInfo, sizeof(MEASURE_REQ_INFO));\n"
@@ -188,7 +189,7 @@ jobs:
               " \t\t\treturn;"
           )
 
-          assert old_hunk2 in text, "❌ 找不到 038 patch Hunk #2 對應片段"
+          assert old_hunk2 in text, "❌ 找不到 038 patch 中 RRM_PeerMeasureReqAction 對應片段"
           text = text.replace(old_hunk2, new_hunk2, 1)
           if not text.endswith("\n"):
               text += "\n"
@@ -197,7 +198,7 @@ jobs:
           print("✅ 038-fix-rrm-snprintf-read-overflow.patch 向下移植修復完成！")
           EOF
 
-          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（不分大小寫清除殘留 mt7981 干擾）
+          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（不分大小寫清除殘留 MT7981 / mt7981 干擾）
           cp -f defconfig/mt7986-ax6000.config .config
           [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ] && cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
           sed -i '/mt7981/Id' .config
@@ -214,7 +215,7 @@ jobs:
           echo "CONFIG_TARGET_mediatek_mt7986=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986_DEVICE_glinet_gl-mt6000=y" >> .config
 
-          # 5. 鎖定驅動版本 7673、射頻韌體 20240823，並鎖定 WARP 晶片為 mt7986
+          # 5. 鎖定驅動版本 7673、WARP 晶片 mt7986 並將射頻韌體切回滿血的 20240823
           sed -i '/CONFIG_MTK_MT_WIFI_DRIVER_VERSION_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_MT7986_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986/d' .config
@@ -243,7 +244,7 @@ jobs:
           find dl -maxdepth 2 -type f \( -name "*20231229*" -o -name "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
 
           echo -e "\n=== [5/5] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
-          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|CONFIG_WARP_CHIPSET" .config | tee -a audit_trace.txt
+          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET" .config | tee -a audit_trace.txt
 
           echo -e "\n=== [DIFF] 與官方 mt7986-ax6000.config 範本之差異比對 ===" | tee -a audit_trace.txt
           # 1. 先將你已經做好的 .config 完整移走隔離（物理保護）
@@ -267,7 +268,7 @@ jobs:
           grep -q 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
           grep -q 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
           grep -q '^CONFIG_WARP_CHIPSET="mt7986"$' .config || { echo "❌ 錯誤：WARP_CHIPSET 未鎖定為 mt7986"; exit 1; }
-          ! grep -i '^CONFIG_.*mt7981' .config || { echo "❌ 錯誤：.config 仍有啟用中的 mt7981 設定"; exit 1; }
+          ! grep -qiE '^CONFIG_.*mt7981' .config || { echo "❌ 錯誤：.config 仍殘留已啟用的 mt7981 設定"; exit 1; }
           grep -q 'mt79xx_20231229-4012a0.tar.xz' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
           echo "✅ 所有逆向追溯與防呆驗證全數通過！"
 
