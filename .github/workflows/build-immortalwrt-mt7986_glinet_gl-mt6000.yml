@@ -10,7 +10,7 @@ env:
 
 jobs:
   extract:
-    name: Extract & Verify patches-7673 (for 7.6.7.2)
+    name: Extract, Refresh & Verify patches-7673 (for 7.6.7.2)
     runs-on: ubuntu-22.04
 
     permissions:
@@ -225,37 +225,106 @@ jobs:
           print("✅ 041-fix-cmm_data-header-translated-port-security.patch 向下移植修復完成！")
           EOF
 
-          # 防呆驗證
+          # 防呆驗證（refresh 前先鎖定邏輯改動）
           [ ! -f "package/mtk/drivers/mt_wifi/patches-7673/040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch" ] || { echo "❌ 錯誤：冗餘的 040 patch 尚未移除"; exit 1; }
           grep -Fqx '@@ -6751,5 +6751,26 @@' package/mtk/drivers/mt_wifi/patches-7673/041-fix-cmm_data-header-translated-port-security.patch || { echo "❌ 錯誤：041 patch 向下移植驗證失敗"; exit 1; }
           [ -z "$(find package/mtk/drivers/mt_wifi/patches-7673 -mindepth 1 -type d -print -quit)" ] || { echo "❌ 錯誤：patches-7673 內出現預期外子目錄"; exit 1; }
 
-      - name: Verify all patches apply cleanly to 7.6.7.2 tarball
+          # 在 quilt refresh 之前，先保存乾淨的「核心邏輯移植 Diff」供人工審核追溯
+          {
+            echo "=== Upstream Commit ==="
+            git log -n 1 --oneline
+            echo ""
+            echo "=== Logic Backport Diff (Before dry quilt refresh) ==="
+            git diff package/mtk/drivers/mt_wifi/patches-7673/
+          } > "$GITHUB_WORKSPACE/patch_diff_logic.txt"
+
+      - name: Dry quilt refresh & strict zero-fuzz equivalence verification
         run: |
-          cd openwrt
-          [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
-
-          TEST_DIR=$(mktemp -d)
-          trap 'rm -rf "$TEST_DIR"' EXIT
-
-          xzcat dl/mt79xx_20231229-4012a0.tar.xz | tar -C "$TEST_DIR" -xf -
-          if [ -d package/mtk/drivers/mt_wifi/src ]; then
-            cp -fpR package/mtk/drivers/mt_wifi/src/. "$TEST_DIR"
+          if ! command -v quilt >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq quilt
           fi
+
+          cd openwrt
+          TARBALL="dl/mt79xx_20231229-4012a0.tar.xz"
+          PATCH_DIR="package/mtk/drivers/mt_wifi/patches-7673"
+          SRC_OVERLAY="package/mtk/drivers/mt_wifi/src"
+          [ -f "$TARBALL" ] || { echo "❌ 錯誤：找不到 $TARBALL"; exit 1; }
+
+          ORIG_DIR=$(mktemp -d)
+          QUILT_DIR=$(mktemp -d)
+          VERIFY_DIR=$(mktemp -d)
+          QUILTRC=$(mktemp)
+          trap 'rm -rf "$ORIG_DIR" "$QUILT_DIR" "$VERIFY_DIR" "$QUILTRC"' EXIT
 
           export LC_ALL=C
           shopt -s nullglob
-          COUNT=0
-          for f in package/mtk/drivers/mt_wifi/patches-7673/*.patch; do
-            echo "=== Testing $(basename "$f") ==="
-            patch -d "$TEST_DIR" -f -p1 -E < "$f"
-            COUNT=$((COUNT + 1))
+
+          unpack_target() {
+            local dest="$1"
+            xzcat "$TARBALL" | tar -C "$dest" -xf -
+            if [ -d "$SRC_OVERLAY" ]; then
+              cp -fpR "$SRC_OVERLAY/." "$dest"
+            fi
+          }
+
+          # 1. 建立基準對照組（套用未 refresh 的 27 支移植版 patch，停用 .orig 備份檔）
+          unpack_target "$ORIG_DIR"
+          ORIG_COUNT=0
+          for f in "$PATCH_DIR"/*.patch; do
+            patch -d "$ORIG_DIR" --no-backup-if-mismatch -f -p1 -E < "$f" >/dev/null
+            ORIG_COUNT=$((ORIG_COUNT + 1))
+          done
+          [ "$ORIG_COUNT" -gt 0 ] || { echo "❌ 錯誤：未找到任何 .patch 檔案"; exit 1; }
+          echo "✅ [1/3] 基準對照組建立完成（共 ${ORIG_COUNT} 支 patch）"
+
+          # 2. 使用 OpenWrt 標準格式執行 dry quilt refresh（隔離系統 quiltrc）
+          cat > "$QUILTRC" <<'EOF'
+          QUILT_PATCHES=patches
+          QUILT_PC=.pc
+          QUILT_PATCH_OPTS="--fuzz=2"
+          QUILT_DIFF_OPTS="-p"
+          QUILT_REFRESH_ARGS="-p ab --no-timestamps --no-index"
+          EOF
+
+          unpack_target "$QUILT_DIR"
+          mkdir -p "$QUILT_DIR/patches"
+          cp -a "$PATCH_DIR"/*.patch "$QUILT_DIR/patches/"
+          find "$QUILT_DIR/patches" -maxdepth 1 -type f -name '*.patch' -printf '%f\n' | LC_ALL=C sort > "$QUILT_DIR/patches/series"
+
+          (
+            cd "$QUILT_DIR"
+            while IFS= read -r patch_name; do
+              echo "=== Quilt push & refresh: ${patch_name} ==="
+              quilt --quiltrc "$QUILTRC" push
+              quilt --quiltrc "$QUILTRC" refresh
+            done < patches/series
+          )
+
+          # 將 refresh 完成的 0 fuzz / 0 offset 補丁寫回 patches-7673/
+          cp -f "$QUILT_DIR/patches"/*.patch "$PATCH_DIR/"
+          echo "✅ [2/3] 全部 ${ORIG_COUNT} 支 patch 已完成 OpenWrt 標準格式 dry quilt refresh"
+
+          # 3. 嚴格驗證：全新解壓並強制 --fuzz=0 且不得出現任何 offset，最後與基準對照組位元級比對
+          unpack_target "$VERIFY_DIR"
+          VERIFY_COUNT=0
+          for f in "$PATCH_DIR"/*.patch; do
+            echo "=== Strict Verify (fuzz=0, offset=0): $(basename "$f") ==="
+            OUT=$(patch -d "$VERIFY_DIR" --fuzz=0 --no-backup-if-mismatch -f -p1 -E < "$f" 2>&1)
+            echo "$OUT"
+            if grep -qE "(with fuzz [0-9]+|offset -?[0-9]+ lines?|Hunk #[0-9]+ FAILED|saving rejects)" <<< "$OUT"; then
+              echo "❌ 錯誤：$(basename "$f") 在 refresh 後仍有 fuzz/offset/失敗訊息！"
+              exit 1
+            fi
+            VERIFY_COUNT=$((VERIFY_COUNT + 1))
           done
 
-          [ "$COUNT" -gt 0 ] || { echo "❌ 錯誤：未找到任何 .patch 檔案"; exit 1; }
-          echo "✅ 全部 ${COUNT} 個 patches-7673 已實測套用至 7.6.7.2 原始碼，零失敗！"
+          [ "$VERIFY_COUNT" -eq "$ORIG_COUNT" ] || { echo "❌ 錯誤：驗證數量不符（${VERIFY_COUNT} vs ${ORIG_COUNT}）"; exit 1; }
+          diff -ruN "$ORIG_DIR" "$VERIFY_DIR" || { echo "❌ 錯誤：refresh 後產生的 C 原始碼與基準對照組存在差異！"; exit 1; }
+          echo "✅ [3/3] 嚴格驗證全數通過：${VERIFY_COUNT} 支 patch 均為 fuzz=0、offset=0，且最終 C 原始碼 100% 位元級一致！"
 
-      - name: Package patches-7673, MD5 and Diff
+      - name: Package refreshed patches-7673, PR file, MD5 and Diff
         id: package
         run: |
           FILE_DATE=$(date +"%Y%m%d_%H%M%S")
@@ -265,36 +334,40 @@ jobs:
 
           mkdir -p "$EXPORT_DIR"
           cp -a openwrt/package/mtk/drivers/mt_wifi/patches-7673 "$EXPORT_DIR/patches-7673"
+          cp -f "$GITHUB_WORKSPACE/patch_diff_logic.txt" "$EXPORT_DIR/patch_diff_logic.txt"
 
-          # 產生基準 Commit 與完整 Git Diff 追溯檔
+          # 獨立匯出一份已重編號的單檔（0 fuzz / 0 offset），方便直接對 Yuzhii0718/patches-7672 發 PR
+          cp -f "$EXPORT_DIR/patches-7673/022-fix-saenguine.patch" "$EXPORT_DIR/024-fix-saenguine.patch"
+
+          # 產生 refresh 後的完整 diff 統計與 MD5、純淨壓縮包
           {
             echo "=== Upstream Commit ==="
             git -C openwrt log -n 1 --oneline
             echo ""
-            echo "=== Git Diff (package/mtk/drivers/mt_wifi/patches-7673/) ==="
-            git -C openwrt diff package/mtk/drivers/mt_wifi/patches-7673/
-          } > "$EXPORT_DIR/patch_diff.txt"
+            echo "=== Git Diff Stat After Dry Quilt Refresh ==="
+            git -C openwrt diff --stat package/mtk/drivers/mt_wifi/patches-7673/
+          } > "$EXPORT_DIR/quilt_refresh_stat.txt"
 
-          # 產生 MD5 與純淨的 patches-7673 目錄壓縮包
           cd "$EXPORT_DIR"
           find patches-7673 -maxdepth 1 -type f -printf '%p\0' | LC_ALL=C sort -z | xargs -0 -r md5sum > md5sum.txt
           zip -r "$ZIP_NAME" patches-7673
 
           PATCH_COUNT=$(find patches-7673 -maxdepth 1 -type f -name '*.patch' | wc -l)
 
-          # 產生 Release 說明（寫在 workspace 根目錄供下一個 step 讀取）
           {
-            echo "## 🧩 MT7986 patches-7673 (Adapted for 7.6.7.2)"
+            echo "## 🧩 MT7986 patches-7673 (Refreshed for 7.6.7.2 — Zero Fuzz / Zero Offset)"
             echo "- Upstream Repo: \`${REPO_URL}\` (\`${REPO_BRANCH}\`)"
             echo "- Upstream Commit: \`$(git -C "$GITHUB_WORKSPACE/openwrt" log -n 1 --oneline)\`"
-            echo "- Verified Target Tarball: \`mt79xx_20231229-4012a0.tar.xz\` (All **${PATCH_COUNT}** patches dry-run applied cleanly)"
-            echo "- Modifications Included:"
-            echo "  - \`022-fix-saenguine.patch\` (backported \`pmf.c\` & \`sae.c\`)"
+            echo "- Verified Target Tarball: \`mt79xx_20231229-4012a0.tar.xz\`"
+            echo "- Verification: All **${PATCH_COUNT}** patches dry \`quilt refresh\`ed (\`-p ab --no-timestamps --no-index\`), re-applied with \`patch --fuzz=0\` (0 fuzz, 0 offset), and verified byte-for-byte identical via \`diff -ruN\`."
+            echo "- Backport Logic Changes (see \`patch_diff_logic.txt\`):"
+            echo "  - \`022-fix-saenguine.patch\` (backported \`pmf.c\` & \`sae.c\`; duplicate \`sae.c\` blocks cleanly merged by \`quilt\`)"
             echo "  - \`037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch\` (backported \`sta/sanity.c\`)"
             echo "  - \`038-fix-rrm-snprintf-read-overflow.patch\` (backported \`rrm.c\`)"
-            echo "  - \`040-ap_mgmt_assoc-...\` (removed; 7.6.7.2 already has target code)"
+            echo "  - \`040-ap_mgmt_assoc-...\` (removed; 7.6.7.2 already retains target code)"
             echo "  - \`041-fix-cmm_data-header-translated-port-security.patch\` (backported \`cmm_data.c\`)"
-            echo "- Archive: \`${ZIP_NAME}\` (extracts directly to \`patches-7673/\`)"
+            echo "- PR-Ready Single File: \`024-fix-saenguine.patch\` (identical to refreshed \`022-fix-saenguine.patch\`, pre-renumbered for \`patches-7672/\`)"
+            echo "- Archive: \`${ZIP_NAME}\` (extracts cleanly to \`patches-7673/\`)"
           } > "$GITHUB_WORKSPACE/release.txt"
 
           echo "EXPORT_DIR=$EXPORT_DIR" >> "$GITHUB_ENV"
@@ -318,7 +391,9 @@ jobs:
           body_path: release.txt
           files: |
             ${{ env.EXPORT_DIR }}/*.zip
-            ${{ env.EXPORT_DIR }}/patch_diff.txt
+            ${{ env.EXPORT_DIR }}/024-fix-saenguine.patch
+            ${{ env.EXPORT_DIR }}/patch_diff_logic.txt
+            ${{ env.EXPORT_DIR }}/quilt_refresh_stat.txt
             ${{ env.EXPORT_DIR }}/md5sum.txt
             ${{ env.EXPORT_DIR }}/patches-7673/*.patch
         env:
