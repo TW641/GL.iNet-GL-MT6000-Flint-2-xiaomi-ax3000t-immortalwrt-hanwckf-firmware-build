@@ -1,4 +1,4 @@
-name: Build ImmortalWrt (Flint 2 Special)
+name: Extract MT7986 7.6.7.2 Compatible Patches
 
 on:
   workflow_dispatch:
@@ -7,72 +7,23 @@ env:
   REPO_URL: https://github.com/hanwckf/immortalwrt-mt798x.git
   REPO_BRANCH: openwrt-21.02
   TZ: Asia/Taipei
-  CONFIG_FILE: .config
-  DIY_P1_SH: diy-part1.sh
-  DIY_P2_SH: diy-part2.sh
 
 jobs:
-  build:
-    name: Build Firmware
+  extract:
+    name: Extract & Verify patches-7673 (for 7.6.7.2)
     runs-on: ubuntu-22.04
 
     permissions:
       contents: write
-      actions: write
 
     steps:
-      - name: Free disk space (Ubuntu)
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: false
-
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Initialization environment
-        env:
-          DEBIAN_FRONTEND: noninteractive
+      - name: Clone source code (shallow)
         run: |
-          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.eu.org/init_build_environment.sh)'
-          sudo -E apt-get -qq autoremove --purge
-          sudo -E apt-get -qq clean
-          sudo timedatectl set-timezone "$TZ"
-          sudo mkdir -p /srcdir
-          sudo chown $USER:$GROUPS /srcdir
+          git clone --depth=1 --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
 
-      - name: Clone source code
-        working-directory: /srcdir
-        run: |
-          df -hT $PWD
-          git clone $REPO_URL -b $REPO_BRANCH openwrt
-          ln -sf /srcdir/openwrt $GITHUB_WORKSPACE/openwrt
-
-      - name: Load custom feeds
+      - name: Adapt patches-7673 for 7.6.7.2
         run: |
           cd openwrt
-          if [ -e "$GITHUB_WORKSPACE/$DIY_P1_SH" ]; then
-            chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
-            "$GITHUB_WORKSPACE/$DIY_P1_SH"
-          fi
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Load custom config
-        run: |
-          if [ -e files ]; then
-            mv files openwrt/files
-          fi
-
-          cd openwrt
-
-          # 1. 將 mt_wifi 與 warp 的底層壓縮包指向 7.6.7.2 版本（沿用現有 patches-7673 與 7673 殼）
-          sed -i 's/mt79xx_20250408-705eb4.tar.xz/mt79xx_20231229-4012a0.tar.xz/g' package/mtk/drivers/mt_wifi/Makefile
-          sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
 
           # 1.1 向下移植修復 patches-7673/022-fix-saenguine.patch 以適配 7.6.7.2
           python3 - <<'EOF'
@@ -274,194 +225,101 @@ jobs:
           print("✅ 041-fix-cmm_data-header-translated-port-security.patch 向下移植修復完成！")
           EOF
 
-          # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（不分大小寫清除殘留 MT7981 / mt7981 干擾）
-          cp -f defconfig/mt7986-ax6000.config .config
-          if [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
-            cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
-          fi
-          sed -i '/mt7981/Id' .config
-
-          # 3. 執行自訂 diy-part2.sh（放在載入 defconfig 之後，避免設定被覆蓋）
-          if [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ]; then
-            chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH"
-            "$GITHUB_WORKSPACE/$DIY_P2_SH"
-          fi
-
-          # 4. 鎖定只編譯 GL-MT6000
-          sed -i '/CONFIG_TARGET_mediatek/d' .config
-          sed -i '/CONFIG_TARGET_DEVICE/d' .config
-          sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
-
-          echo "CONFIG_TARGET_mediatek=y" >> .config
-          echo "CONFIG_TARGET_mediatek_mt7986=y" >> .config
-          echo "CONFIG_TARGET_mediatek_mt7986_DEVICE_glinet_gl-mt6000=y" >> .config
-
-          # 5. 鎖定驅動版本 7673、WARP 晶片 mt7986、關閉 MT7981 殘留低記憶體壓縮，並切回滿血 20240823 射頻韌體
-          sed -i '/CONFIG_MTK_MT_WIFI_DRIVER_VERSION_/d' .config
-          sed -i '/CONFIG_MTK_MT_WIFI_MT7986_/d' .config
-          sed -i '/CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986/d' .config
-          sed -i '/CONFIG_WARP_CHIPSET/d' .config
-          sed -i '/CONFIG_MTK_MEMORY_SHRINK/d' .config
-
-          echo 'CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y' >> .config
-          echo 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' >> .config
-          echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' >> .config
-          echo 'CONFIG_WARP_CHIPSET="mt7986"' >> .config
-          echo '# CONFIG_MTK_MEMORY_SHRINK is not set' >> .config
-          echo '# CONFIG_MTK_MEMORY_SHRINK_AGGRESS is not set' >> .config
-
-          # 6. 展開最終設定
-          make defconfig
-
-          # 7. 【嚴格驗證與逆向追溯報告生成（最大化驗證）】
-          echo "=== [1/5] 原始碼基準 Commit 追溯 ===" | tee audit_trace.txt
-          git log -n 1 --oneline | tee -a audit_trace.txt
-
-          echo -e "\n=== [2/5] Makefile 與向下移植 Patch 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
-          git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile package/mtk/drivers/mt_wifi/patches-7673/ | tee -a audit_trace.txt
-
-          echo -e "\n=== [3/5] Kconfig 射頻韌體定義與實體檔案 MD5 驗證 ===" | tee -a audit_trace.txt
-          grep -C 4 'MTK_MT_WIFI_MT7986_20240823' package/mtk/drivers/mt_wifi/config.in | tee -a audit_trace.txt || true
-          find package/mtk -type f -path "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
-
-          echo -e "\n=== [4/5] dl/ 實體壓縮包搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
-          find dl -maxdepth 2 -type f \( -name "*20231229*" -o -path "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
-
-          echo -e "\n=== [5/5] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
-          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET|MTK_MEMORY_SHRINK" .config | tee -a audit_trace.txt
-
-          echo -e "\n=== [DIFF] 與官方 mt7986-ax6000.config 範本之差異比對 ===" | tee -a audit_trace.txt
-          # 1. 先將你已經做好的 .config 完整移走隔離（物理保護）
-          mv .config .config.custom
-
-          # 2. 用官方範本生成標準展開檔
-          cp -f defconfig/mt7986-ax6000.config .config
-          make defconfig >/dev/null 2>&1
-          mv .config .config.official
-
-          # 3. 立刻把你原本的 .config 原封不動還原回來
-          mv .config.custom .config
-
-          # 4. 進行純唯讀文字比對並清理暫存檔
-          diff -u .config.official .config | grep -E "^[+-]CONFIG_" | tee -a audit_trace.txt || true
-          rm -f .config.official
-
-          # 8. 【防呆驗證檢查】若任一關鍵檔案或設定未生效，立即報錯中斷編譯
-          [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
-          [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
+          # 防呆驗證
           [ ! -f "package/mtk/drivers/mt_wifi/patches-7673/040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch" ] || { echo "❌ 錯誤：冗餘的 040 patch 尚未移除"; exit 1; }
           grep -Fqx '@@ -6751,5 +6751,26 @@' package/mtk/drivers/mt_wifi/patches-7673/041-fix-cmm_data-header-translated-port-security.patch || { echo "❌ 錯誤：041 patch 向下移植驗證失敗"; exit 1; }
-          [ -n "$(find package/mtk dl -type f -path '*20240823*' -print -quit)" ] || { echo "❌ 錯誤：找不到 20240823 實體射頻韌體檔"; exit 1; }
-          grep -q '^CONFIG_MTK_MT_WIFI_MT7986_20240823=y$' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
-          grep -q '^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"$' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
-          grep -q '^CONFIG_WARP_CHIPSET="mt7986"$' .config || { echo "❌ 錯誤：WARP_CHIPSET 未鎖定為 mt7986"; exit 1; }
-          ! grep -q '^CONFIG_MTK_MEMORY_SHRINK=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK 未關閉"; exit 1; }
-          ! grep -q '^CONFIG_MTK_MEMORY_SHRINK_AGGRESS=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK_AGGRESS 未關閉"; exit 1; }
-          ! grep -qiE '^CONFIG_.*mt7981' .config || { echo "❌ 錯誤：.config 仍殘留已啟用的 mt7981 設定"; exit 1; }
-          grep -q 'mt79xx_20231229-4012a0.tar.xz' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
-          grep -q 'warp_20231229-5f71ec.tar.xz' package/mtk/drivers/warp/Makefile || { echo "❌ 錯誤：warp Makefile 替換失敗"; exit 1; }
-          echo "✅ 所有逆向追溯與防呆驗證全數通過！"
+          [ -z "$(find package/mtk/drivers/mt_wifi/patches-7673 -mindepth 1 -type d -print -quit)" ] || { echo "❌ 錯誤：patches-7673 內出現預期外子目錄"; exit 1; }
 
-      - name: Download package
+      - name: Verify all patches apply cleanly to 7.6.7.2 tarball
+        run: |
+          cd openwrt
+          [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
+
+          TEST_DIR=$(mktemp -d)
+          trap 'rm -rf "$TEST_DIR"' EXIT
+
+          xzcat dl/mt79xx_20231229-4012a0.tar.xz | tar -C "$TEST_DIR" -xf -
+          if [ -d package/mtk/drivers/mt_wifi/src ]; then
+            cp -fpR package/mtk/drivers/mt_wifi/src/. "$TEST_DIR"
+          fi
+
+          export LC_ALL=C
+          shopt -s nullglob
+          COUNT=0
+          for f in package/mtk/drivers/mt_wifi/patches-7673/*.patch; do
+            echo "=== Testing $(basename "$f") ==="
+            patch -d "$TEST_DIR" -f -p1 -E < "$f"
+            COUNT=$((COUNT + 1))
+          done
+
+          [ "$COUNT" -gt 0 ] || { echo "❌ 錯誤：未找到任何 .patch 檔案"; exit 1; }
+          echo "✅ 全部 ${COUNT} 個 patches-7673 已實測套用至 7.6.7.2 原始碼，零失敗！"
+
+      - name: Package patches-7673, MD5 and Diff
         id: package
         run: |
-          cd openwrt
-          make download -j8
-          find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
-          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
+          FILE_DATE=$(date +"%Y%m%d_%H%M%S")
+          RELEASE_TAG="Patches-7673_7672_$(date +"%Y.%m.%d-%H%M%S")"
+          EXPORT_DIR="$GITHUB_WORKSPACE/export_patches"
+          ZIP_NAME="patches-7673_mt7986_7672_${FILE_DATE}.zip"
 
-      - name: Compile the firmware
-        id: compile
-        run: |
-          cd openwrt
-          echo -e "$(nproc) thread compile"
+          mkdir -p "$EXPORT_DIR"
+          cp -a openwrt/package/mtk/drivers/mt_wifi/patches-7673 "$EXPORT_DIR/patches-7673"
 
-          set -o pipefail
-          make -j$(nproc) 2>&1 | tee build.log || make -j1 V=s 2>&1 | tee -a build.log
-
-          echo "status=success" >> $GITHUB_OUTPUT
-
-          echo "DEVICE_NAME=gl-mt6000" >> $GITHUB_ENV
-          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
-
-      - name: Check space usage
-        if: (!cancelled())
-        run: df -hT
-
-      - name: Organize, MD5 and Zip
-        id: organize
-        if: steps.compile.outputs.status == 'success' && !cancelled()
-        run: |
-          TARGET_DIR=$(ls -d openwrt/bin/targets/*/* | head -n 1)
-
-          cp openwrt/build.log "$TARGET_DIR/build.log"
-          cp openwrt/audit_trace.txt "$TARGET_DIR/audit_trace.txt"
-
-          cd "$TARGET_DIR"
-          rm -rf packages
-
-          find . -maxdepth 1 -type f ! -name 'md5sum.txt' -printf '%P\0' | sort -z | xargs -0 -r md5sum > md5sum.txt
-
-          zip -r "ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}.zip" ./*
-
-          echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-          echo "status=success" >> $GITHUB_OUTPUT
-
-      - name: Upload firmware directory
-        uses: actions/upload-artifact@v4
-        if: steps.organize.outputs.status == 'success' && !cancelled()
-        with:
-          name: ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-          path: ${{ env.FIRMWARE }}
-
-      - name: Upload failure debug logs and .rej files
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-failure-${{ github.run_number }}
-          path: |
-            openwrt/build.log
-            openwrt/audit_trace.txt
-            openwrt/build_dir/**/*.rej
-          if-no-files-found: ignore
-
-      - name: Generate release tag
-        id: tag
-        if: steps.organize.outputs.status == 'success' && !cancelled()
-        run: |
-          echo "release_tag=ImmortalWrt_Flint2_$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+          # 產生基準 Commit 與完整 Git Diff 追溯檔
           {
-            echo "## 🏥 ImmortalWrt - Flint 2 (GL-MT6000)"
-            echo "- Source: Hanwckf"
-            echo "- Target: MT7986 (eMMC)"
-            echo "- Package: ZIP (Includes Firmware + Log + MD5 + Audit Trace)"
-          } > release.txt
-          echo "status=success" >> $GITHUB_OUTPUT
+            echo "=== Upstream Commit ==="
+            git -C openwrt log -n 1 --oneline
+            echo ""
+            echo "=== Git Diff (package/mtk/drivers/mt_wifi/patches-7673/) ==="
+            git -C openwrt diff package/mtk/drivers/mt_wifi/patches-7673/
+          } > "$EXPORT_DIR/patch_diff.txt"
 
-      - name: Upload firmware to release
-        id: release
+          # 產生 MD5 與純淨的 patches-7673 目錄壓縮包
+          cd "$EXPORT_DIR"
+          find patches-7673 -maxdepth 1 -type f -printf '%p\0' | LC_ALL=C sort -z | xargs -0 -r md5sum > md5sum.txt
+          zip -r "$ZIP_NAME" patches-7673
+
+          PATCH_COUNT=$(find patches-7673 -maxdepth 1 -type f -name '*.patch' | wc -l)
+
+          # 產生 Release 說明（寫在 workspace 根目錄供下一個 step 讀取）
+          {
+            echo "## 🧩 MT7986 patches-7673 (Adapted for 7.6.7.2)"
+            echo "- Upstream Repo: \`${REPO_URL}\` (\`${REPO_BRANCH}\`)"
+            echo "- Upstream Commit: \`$(git -C "$GITHUB_WORKSPACE/openwrt" log -n 1 --oneline)\`"
+            echo "- Verified Target Tarball: \`mt79xx_20231229-4012a0.tar.xz\` (All **${PATCH_COUNT}** patches dry-run applied cleanly)"
+            echo "- Modifications Included:"
+            echo "  - \`022-fix-saenguine.patch\` (backported \`pmf.c\` & \`sae.c\`)"
+            echo "  - \`037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch\` (backported \`sta/sanity.c\`)"
+            echo "  - \`038-fix-rrm-snprintf-read-overflow.patch\` (backported \`rrm.c\`)"
+            echo "  - \`040-ap_mgmt_assoc-...\` (removed; 7.6.7.2 already has target code)"
+            echo "  - \`041-fix-cmm_data-header-translated-port-security.patch\` (backported \`cmm_data.c\`)"
+            echo "- Archive: \`${ZIP_NAME}\` (extracts directly to \`patches-7673/\`)"
+          } > "$GITHUB_WORKSPACE/release.txt"
+
+          echo "EXPORT_DIR=$EXPORT_DIR" >> "$GITHUB_ENV"
+          echo "FILE_DATE=$FILE_DATE" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: Upload patches to Artifacts
+        uses: actions/upload-artifact@v4
+        if: steps.package.outputs.status == 'success' && !cancelled()
+        with:
+          name: patches-7673_mt7986_7672_${{ env.FILE_DATE }}
+          path: ${{ env.EXPORT_DIR }}
+
+      - name: Upload patches to Release
         uses: softprops/action-gh-release@v2
-        if: steps.tag.outputs.status == 'success' && !cancelled()
+        if: steps.package.outputs.status == 'success' && !cancelled()
         with:
-          tag_name: ${{ steps.tag.outputs.release_tag }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          make_latest: "false"
           body_path: release.txt
-          files: ${{ env.FIRMWARE }}/*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Delete workflow runs
-        uses: Mattraks/delete-workflow-runs@v2
-        with:
-          token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          retain_days: 7
-          keep_minimum_runs: 3
-
-      - name: Remove old Releases
-        uses: dev-drprasad/delete-older-releases@v0.3.4
-        if: steps.release.outputs.status == 'success' && !cancelled()
-        with:
-          keep_latest: 3
-          delete_tags: true
+          files: |
+            ${{ env.EXPORT_DIR }}/*.zip
+            ${{ env.EXPORT_DIR }}/patch_diff.txt
+            ${{ env.EXPORT_DIR }}/md5sum.txt
+            ${{ env.EXPORT_DIR }}/patches-7673/*.patch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
