@@ -1,36 +1,86 @@
-name: Extract MT7986 7.6.7.2 Compatible Patches
+name: Refresh PR SAEnguine Patch for Target Repos (mt_wifi 7.6.7.2)
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Target repository to refresh SAEnguine patch against"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - yuzhii0718
+          - chasey-dev
 
 env:
-  REPO_URL: https://github.com/hanwckf/immortalwrt-mt798x.git
-  REPO_BRANCH: openwrt-21.02
+  UPSTREAM_REPO_URL: https://github.com/hanwckf/immortalwrt-mt798x.git
+  UPSTREAM_REPO_BRANCH: openwrt-21.02
   TZ: Asia/Taipei
 
 jobs:
-  extract:
-    name: Extract, Refresh & Verify patches-7673 (for 7.6.7.2)
+  select:
+    name: Select Target Repo(s)
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build target matrix
+        id: set-matrix
+        env:
+          TARGET_INPUT: ${{ inputs.target }}
+        run: |
+          case "${TARGET_INPUT:-all}" in
+            yuzhii0718)
+              echo 'matrix={"include":[{"id":"yuzhii0718","repo_url":"https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf.git","repo_branch":"openwrt-21.02","patch_dir":"package/mtk/drivers/mt_wifi/patches-7672","new_patch":"024-fix-saenguine.patch"}]}' >> "$GITHUB_OUTPUT"
+              ;;
+            chasey-dev)
+              echo 'matrix={"include":[{"id":"chasey-dev","repo_url":"https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git","repo_branch":"25.12","patch_dir":"package/mtk/drivers/mt_wifi/patches-7672","new_patch":"040-fix-saenguine.patch"}]}' >> "$GITHUB_OUTPUT"
+              ;;
+            all)
+              echo 'matrix={"include":[{"id":"yuzhii0718","repo_url":"https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf.git","repo_branch":"openwrt-21.02","patch_dir":"package/mtk/drivers/mt_wifi/patches-7672","new_patch":"024-fix-saenguine.patch"},{"id":"chasey-dev","repo_url":"https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git","repo_branch":"25.12","patch_dir":"package/mtk/drivers/mt_wifi/patches-7672","new_patch":"040-fix-saenguine.patch"}]}' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "❌ 錯誤：未知的目標參數 ${TARGET_INPUT}"
+              exit 1
+              ;;
+          esac
+
+  refresh:
+    name: Refresh & Verify (${{ matrix.id }} - ${{ matrix.new_patch }})
+    needs: select
     runs-on: ubuntu-22.04
 
     permissions:
       contents: write
 
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+
+    env:
+      TARGET_ID: ${{ matrix.id }}
+      TARGET_REPO_URL: ${{ matrix.repo_url }}
+      TARGET_REPO_BRANCH: ${{ matrix.repo_branch }}
+      TARGET_PATCH_DIR: ${{ matrix.patch_dir }}
+      NEW_PATCH_NAME: ${{ matrix.new_patch }}
+
     steps:
-      - name: Clone source code (shallow)
+      - name: Clone upstream (hanwckf) and target repo (shallow)
         run: |
-          git clone --depth=1 --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          git clone --depth=1 --single-branch -b "$UPSTREAM_REPO_BRANCH" "$UPSTREAM_REPO_URL" upstream_hanwckf
+          git clone --depth=1 --single-branch -b "$TARGET_REPO_BRANCH" "$TARGET_REPO_URL" target_repo
 
-      - name: Adapt patches-7673 for 7.6.7.2
+      - name: Backport upstream 022-fix-saenguine.patch for 7.6.7.2
         run: |
-          cd openwrt
+          cd upstream_hanwckf
 
-          # 1.1 向下移植修復 patches-7673/022-fix-saenguine.patch 以適配 7.6.7.2
           python3 - <<'EOF'
           import re
           from pathlib import Path
 
           p = Path("package/mtk/drivers/mt_wifi/patches-7673/022-fix-saenguine.patch")
+          assert p.is_file(), "❌ 找不到上游 022-fix-saenguine.patch"
           text = p.read_text(encoding="utf-8")
 
           # 修復 1：pmf.c（對齊 7.6.7.2 語法，保留 UCHAR Category，僅套用 & 0x7F）
@@ -76,7 +126,7 @@ jobs:
           assert old_sae in text, "❌ 找不到 sae.c 對應的 patch 片段"
           text = text.replace(old_sae, new_sae, 1)
 
-          # 修復 3：清除上游原補丁在 ap_mgmt_assoc.c 新增空白行殘留的尾端空白，消除 quilt trailing whitespace 警告
+          # 修復 3：清除上游原補丁在 ap_mgmt_assoc.c 新增空白行殘留的尾端空白
           ws_pattern = re.compile(
               r"(\+\t+IAPP_L2_Update_Frame_Send\(pAd, pEntry->Addr, pEntry->wdev->wdev_idx\);\n)"
               r"\+[ \t]+\n"
@@ -90,205 +140,124 @@ jobs:
               text += "\n"
 
           p.write_text(text, encoding="utf-8", newline="\n")
-          print("✅ 022-fix-saenguine.patch 向下移植修復完成！")
+          print("✅ 上游 022-fix-saenguine.patch 已完成 7.6.7.2 基礎向下移植！")
           EOF
 
-          # 1.2 向下移植修復 patches-7673/037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch 以適配 7.6.7.2
-          python3 - <<'EOF'
-          from pathlib import Path
+          cp -f package/mtk/drivers/mt_wifi/patches-7673/022-fix-saenguine.patch "$GITHUB_WORKSPACE/base_saenguine_7672.patch"
 
-          p = Path("package/mtk/drivers/mt_wifi/patches-7673/037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch")
-          text = p.read_text(encoding="utf-8")
-
-          assert "NdisMoveMemory(&ie_list->rsnxe_ie_len, pEid, pEid->Len + 2);" in text, "❌ 037 patch 原始內容與預期不符"
-          assert "NdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);" in text, "❌ 037 patch 目標內容與預期不符"
-
-          new_patch = (
-              "--- a/mt_wifi/embedded/sta/sanity.c\n"
-              "+++ b/mt_wifi/embedded/sta/sanity.c\n"
-              "@@ -375,5 +375,9 @@ BOOLEAN PeerAssocRspSanity(\n"
-              " #endif /* DOT11R_FT_SUPPORT */\n"
-              " \t\t\t/* Copy whole RSNXE context */\n"
-              "-\t\t\tNdisMoveMemory(&ie_list->rsnxe_ie_len, pEid, pEid->Len + 2);\n"
-              "+\t\t\tif ((pEid->Len + 2) <= sizeof(ie_list->rsnxe_ie))\n"
-              "+\t\t\t\tNdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);\n"
-              "+\t\t\telse\n"
-              "+\t\t\t\tMTWF_DBG(NULL, DBG_CAT_CLIENT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
-              "+\t\t\t\t\t\"No enough buffer size for ie_list->rsnxe_ie!\\n\");\n"
-              " \t\t\tie_list->rsnxe_ie_len = pEid->Len + 2;\n"
-              " \t\t\tbreak;\n"
-          )
-
-          p.write_text(new_patch, encoding="utf-8", newline="\n")
-          print("✅ 037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch 向下移植修復完成！")
-          EOF
-
-          # 1.3 向下移植修復 patches-7673/038-fix-rrm-snprintf-read-overflow.patch 以適配 7.6.7.2
-          python3 - <<'EOF'
-          from pathlib import Path
-
-          p = Path("package/mtk/drivers/mt_wifi/patches-7673/038-fix-rrm-snprintf-read-overflow.patch")
-          text = p.read_text(encoding="utf-8")
-
-          # 保留 Hunk #1，僅將 Hunk #2 對齊 7.6.7.2 的 ssidbuf 並套用 "%.*s" 修復
-          old_hunk2 = (
-              "@@ -2649,7 +2649,7 @@ VOID RRM_PeerMeasureReqAction(\n"
-              " \t\tmemcpy(&pBcnReqData->MeasureReqInfo_scan, &MeasureReqInfo, sizeof(MEASURE_REQ_INFO));\n"
-              " \t\tmemcpy(pBcnReqData->Addr1Req, pFr->Hdr.Addr1, 6);\n"
-              " \t\tmemcpy(pBcnReqData->Addr2Req, pFr->Hdr.Addr2, 6);\n"
-              "-\t\tret = snprintf(pBcnReqData->ReqSsid, SsidLen+1, \"%s\", pSsid);\n"
-              "+\t\tret = snprintf(pBcnReqData->ReqSsid, sizeof(pBcnReqData->ReqSsid), \"%.*s\", SsidLen, pSsid);\n"
-              " \t\tif (os_snprintf_error(sizeof(pBcnReqData->ReqSsid), ret)) {\n"
-              " \t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR, \"%s : snprintf error\\n\", __func__);\n"
-              " \t\t\treturn;"
-          )
-          new_hunk2 = (
-              "@@ -2590,7 +2590,7 @@ VOID RRM_PeerMeasureReqAction(\n"
-              " \t\tScanTab = get_scan_tab_by_wdev(pAd, wdev);\n"
-              " \t\tif (!ScanTab)\n"
-              " \t\t\treturn;\n"
-              "-\t\tret = snprintf(ssidbuf, sizeof(ssidbuf), \"%s\", pSsid);\n"
-              "+\t\tret = snprintf(ssidbuf, sizeof(ssidbuf), \"%.*s\", SsidLen, pSsid);\n"
-              " \t\tif (os_snprintf_error(sizeof(ssidbuf), ret)) {\n"
-              " \t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR, \"%s : snprintf error\\n\", __func__);\n"
-              " \t\t\treturn;"
-          )
-
-          assert old_hunk2 in text, "❌ 找不到 038 patch 中 RRM_PeerMeasureReqAction 對應片段"
-          text = text.replace(old_hunk2, new_hunk2, 1)
-          if not text.endswith("\n"):
-              text += "\n"
-
-          p.write_text(text, encoding="utf-8", newline="\n")
-          print("✅ 038-fix-rrm-snprintf-read-overflow.patch 向下移植修復完成！")
-          EOF
-
-          # 1.4 驗證並移除 patches-7673/040（該 patch 為將 7.6.7.3 還原回 7.6.7.2 原狀，7.6.7.2 本身已具備目標程式碼）
-          python3 - <<'EOF'
-          from pathlib import Path
-
-          p = Path("package/mtk/drivers/mt_wifi/patches-7673/040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch")
-          assert p.is_file(), "❌ 找不到預期的 040 patch 檔案"
-          text = p.read_text(encoding="utf-8")
-
-          hunk_count = sum(1 for line in text.splitlines() if line.startswith("@@ "))
-          assert hunk_count == 1, f"❌ 040 patch 包含 {hunk_count} 個 hunk（預期僅 1 個），請人工確認"
-          assert "-\t\t\tif (eid_ptr->Len > MAX_LEN_OF_SUPPORTED_CHL || (eid_ptr->Len % 2)) {" in text, "❌ 040 patch 刪除行與預期不符"
-          assert "+\t\t\tif (eid_ptr->Len % 2) {" in text, "❌ 040 patch 新增行與預期不符"
-
-          p.unlink()
-          print("✅ 040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch 已驗證為 7.6.7.3→7.6.7.2 還原修補，已安全移除！")
-          EOF
-
-          # 1.5 向下移植修復 patches-7673/041-fix-cmm_data-header-translated-port-security.patch 以適配 7.6.7.2
-          python3 - <<'EOF'
-          from pathlib import Path
-
-          p = Path("package/mtk/drivers/mt_wifi/patches-7673/041-fix-cmm_data-header-translated-port-security.patch")
-          assert p.is_file(), "❌ 找不到預期的 041 patch 檔案"
-          text = p.read_text(encoding="utf-8")
-
-          hunk_count = sum(1 for line in text.splitlines() if line.startswith("@@ "))
-          assert hunk_count == 1, f"❌ 041 patch 包含 {hunk_count} 個 hunk（預期僅 1 個），請人工確認"
-          assert "pSrcEntry = MacTableLookup(pAd, pRxBlk->Addr2);" in text, "❌ 041 patch 原始內容與預期不符"
-          assert "tr_entry = &tr_ctl->tr_entry[pEntry->wcid];" in text, "❌ 041 patch 目標內容與預期不符"
-
-          marker = "--- a/mt_wifi/embedded/common/cmm_data.c\n"
-          idx = text.find(marker)
-          assert idx != -1, "❌ 找不到 041 patch 的 diff 標頭"
-          header = text[:idx]
-
-          new_diff = (
-              "--- a/mt_wifi/embedded/common/cmm_data.c\n"
-              "+++ b/mt_wifi/embedded/common/cmm_data.c\n"
-              "@@ -6751,5 +6751,26 @@\n"
-              " VOID rx_802_3_data_frm_announce(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *pEntry, RX_BLK *pRxBlk, struct wifi_dev *wdev)\n"
-              " {\n"
-              "+\tBOOLEAN eth_frame = FALSE;\n"
-              "+\tUCHAR *pData = pRxBlk->pData;\n"
-              "+\tUINT data_len = pRxBlk->DataSize;\n"
-              "+\tUCHAR wdev_idx = wdev->wdev_idx;\n"
-              " \tFRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;\n"
-              " \n"
-              "+\tif (pEntry && pEntry->Sst == SST_ASSOC) {\n"
-              "+\t\tstruct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;\n"
-              "+\t\tSTA_TR_ENTRY *tr_entry;\n"
-              "+\n"
-              "+\t\t/*\n"
-              "+\t\t * Header translation reconstructs Addr2 as the frame source, so the old\n"
-              "+\t\t * code used it to look up the source STA. That hash lookup can miss and\n"
-              "+\t\t * duplicates the RX-WCID lookup. pEntry is already the peer selected for\n"
-              "+\t\t * this RX WCID, so use it to keep port security bound to the RX peer.\n"
-              "+\t\t */\n"
-              "+\t\ttr_entry = &tr_ctl->tr_entry[pEntry->wcid];\n"
-              "+\t\tif ((tr_entry->PortSecured != WPA_802_1X_PORT_SECURED) &&\n"
-              "+\t\t\t!RTMPCheckWPAframe(pAd, pEntry, pData, data_len, wdev_idx, eth_frame)) {\n"
-              "+\t\t\tRELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);\n"
-              "+\t\t\treturn;\n"
-              "+\t\t}\n"
-              "+\t}\n"
-              " \tif (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC   &&\t(FC->Type == FC_TYPE_DATA)) {\n"
-          )
-
-          p.write_text(header + new_diff, encoding="utf-8", newline="\n")
-          print("✅ 041-fix-cmm_data-header-translated-port-security.patch 向下移植修復完成！")
-          EOF
-
-          # 防呆驗證（refresh 前先鎖定邏輯改動）
-          [ ! -f "package/mtk/drivers/mt_wifi/patches-7673/040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch" ] || { echo "❌ 錯誤：冗餘的 040 patch 尚未移除"; exit 1; }
-          grep -Fqx '@@ -6751,5 +6751,26 @@' package/mtk/drivers/mt_wifi/patches-7673/041-fix-cmm_data-header-translated-port-security.patch || { echo "❌ 錯誤：041 patch 向下移植驗證失敗"; exit 1; }
-          [ -z "$(find package/mtk/drivers/mt_wifi/patches-7673 -mindepth 1 -type d -print -quit)" ] || { echo "❌ 錯誤：patches-7673 內出現預期外子目錄"; exit 1; }
-
-          # 在 quilt refresh 之前，先保存乾淨的「核心邏輯移植 Diff」供人工審核追溯
           {
-            echo "=== Upstream Commit ==="
+            echo "=== Upstream Patch Source Commit ==="
             git log -n 1 --oneline
             echo ""
-            echo "=== Logic Backport Diff (Before dry quilt refresh) ==="
-            git diff package/mtk/drivers/mt_wifi/patches-7673/
+            echo "=== Logic Backport Diff (022-fix-saenguine.patch for 7.6.7.2) ==="
+            git diff package/mtk/drivers/mt_wifi/patches-7673/022-fix-saenguine.patch
           } > "$GITHUB_WORKSPACE/patch_diff_logic.txt"
 
-      - name: Dry quilt refresh & strict zero-fuzz equivalence verification
+      - name: Dry quilt refresh & strict zero-fuzz verify on target patches-7672
         run: |
           if ! command -v quilt >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq quilt
           fi
 
-          cd openwrt
-          TARBALL="dl/mt79xx_20231229-4012a0.tar.xz"
-          PATCH_DIR="package/mtk/drivers/mt_wifi/patches-7673"
-          SRC_OVERLAY="package/mtk/drivers/mt_wifi/src"
-          [ -f "$TARBALL" ] || { echo "❌ 錯誤：找不到 $TARBALL"; exit 1; }
+          export LC_ALL=C
+          shopt -s nullglob
 
+          TARGET_PATCH_ABS="$GITHUB_WORKSPACE/target_repo/$TARGET_PATCH_DIR"
+          TARGET_SRC_OVERLAY="$GITHUB_WORKSPACE/target_repo/package/mtk/drivers/mt_wifi/src"
+          TARGET_MAKEFILE="$GITHUB_WORKSPACE/target_repo/package/mtk/drivers/mt_wifi/Makefile"
+          UPSTREAM_TARBALL="$GITHUB_WORKSPACE/upstream_hanwckf/dl/mt79xx_20231229-4012a0.tar.xz"
+          TARGET_TARBALL="$GITHUB_WORKSPACE/target_repo/dl/mt79xx_20231229-4012a0.tar.xz"
+
+          [ -d "$TARGET_PATCH_ABS" ] || { echo "❌ 錯誤：目標目錄不存在 ($TARGET_PATCH_DIR)"; exit 1; }
+          [ -f "$UPSTREAM_TARBALL" ] || { echo "❌ 錯誤：上游壓縮包不存在 ($UPSTREAM_TARBALL)"; exit 1; }
+          [ ! -f "$TARGET_PATCH_ABS/$NEW_PATCH_NAME" ] || { echo "❌ 錯誤：目標目錄已存在 $NEW_PATCH_NAME"; exit 1; }
+
+          # 防呆 1：確認新補丁編號未與目標現有補丁撞號，且排序嚴格落在最後
+          NEW_PREFIX="${NEW_PATCH_NAME%%-*}"
+          if find "$TARGET_PATCH_ABS" -maxdepth 1 -type f -name "${NEW_PREFIX}-*.patch" | grep -q .; then
+            echo "❌ 錯誤：目標目錄已存在前綴編號 ${NEW_PREFIX}- 的 patch！"
+            exit 1
+          fi
+
+          EXISTING_LIST=$(mktemp)
           ORIG_DIR=$(mktemp -d)
           QUILT_DIR=$(mktemp -d)
           VERIFY_DIR=$(mktemp -d)
           QUILTRC=$(mktemp)
-          trap 'rm -rf "$ORIG_DIR" "$QUILT_DIR" "$VERIFY_DIR" "$QUILTRC"' EXIT
+          trap 'rm -rf "$EXISTING_LIST" "$ORIG_DIR" "$QUILT_DIR" "$VERIFY_DIR" "$QUILTRC"' EXIT
 
-          export LC_ALL=C
-          shopt -s nullglob
+          find "$TARGET_PATCH_ABS" -maxdepth 1 -type f -name '*.patch' -printf '%f\n' | LC_ALL=C sort > "$EXISTING_LIST"
+          EXISTING_COUNT=$(wc -l < "$EXISTING_LIST")
+          [ "$EXISTING_COUNT" -gt 0 ] || { echo "❌ 錯誤：目標目錄內找不到任何既有 .patch"; exit 1; }
+
+          LAST_EXISTING=$(tail -n 1 "$EXISTING_LIST")
+          if [ "$(printf '%s\n%s\n' "$LAST_EXISTING" "$NEW_PATCH_NAME" | LC_ALL=C sort | tail -n 1)" != "$NEW_PATCH_NAME" ]; then
+            echo "❌ 錯誤：${NEW_PATCH_NAME} 未排在既有最後一支 patch (${LAST_EXISTING}) 之後！"
+            exit 1
+          fi
+
+          # 防呆 2：決定 7.6.7.2 壓縮包來源並記錄目標 Makefile 與 SHA256
+          if [ -f "$TARGET_TARBALL" ]; then
+            TARBALL="$TARGET_TARBALL"
+            TARBALL_SOURCE="target_repo/dl/mt79xx_20231229-4012a0.tar.xz"
+          else
+            TARBALL="$UPSTREAM_TARBALL"
+            TARBALL_SOURCE="upstream_hanwckf/dl/mt79xx_20231229-4012a0.tar.xz (fallback; target repo does not track dl/)"
+          fi
+
+          {
+            echo "=== Target Repo Info ==="
+            echo "Target ID: ${TARGET_ID}"
+            echo "Repo URL: ${TARGET_REPO_URL}"
+            echo "Branch: ${TARGET_REPO_BRANCH}"
+            echo "Target Commit: $(git -C "$GITHUB_WORKSPACE/target_repo" log -n 1 --oneline)"
+            echo "Patch Dir: ${TARGET_PATCH_DIR}"
+            echo "Existing Patch Count: ${EXISTING_COUNT} (last: ${LAST_EXISTING})"
+            echo "New PR Patch: ${NEW_PATCH_NAME}"
+            echo ""
+            echo "=== Tarball & Target Makefile Check ==="
+            echo "Tarball Used: ${TARBALL_SOURCE}"
+            echo "Tarball SHA256: $(sha256sum "$TARBALL" | awk '{print $1}')"
+            if [ -f "$TARGET_MAKEFILE" ]; then
+              echo "--- Target mt_wifi/Makefile (7672 / 20231229 / 4012a0 matches) ---"
+              grep -nE "7672|20231229|4012a0" "$TARGET_MAKEFILE" || true
+            fi
+          } | tee "$GITHUB_WORKSPACE/verify_report.txt"
 
           unpack_target() {
             local dest="$1"
             xzcat "$TARBALL" | tar -C "$dest" -xf -
-            if [ -d "$SRC_OVERLAY" ]; then
-              cp -fpR "$SRC_OVERLAY/." "$dest"
+            [ -d "$dest/mt_wifi" ] || { echo "❌ 錯誤：解壓縮後找不到 mt_wifi/ 目錄"; exit 1; }
+            if [ -d "$TARGET_SRC_OVERLAY" ]; then
+              cp -fpR "$TARGET_SRC_OVERLAY/." "$dest"
             fi
           }
 
-          # 1. 建立基準對照組（套用未 refresh 的 27 支移植版 patch，停用 .orig 備份檔）
+          # 1. 建立基準對照組：先套用目標既有補丁，再套用未 refresh 的 base_saenguine_7672.patch
           unpack_target "$ORIG_DIR"
-          ORIG_COUNT=0
-          for f in "$PATCH_DIR"/*.patch; do
-            patch -d "$ORIG_DIR" --no-backup-if-mismatch -f -p1 -E < "$f" >/dev/null
-            ORIG_COUNT=$((ORIG_COUNT + 1))
-          done
-          [ "$ORIG_COUNT" -gt 0 ] || { echo "❌ 錯誤：未找到任何 .patch 檔案"; exit 1; }
-          echo "✅ [1/3] 基準對照組建立完成（共 ${ORIG_COUNT} 支 patch）"
+          while IFS= read -r p_name; do
+            if ! patch -d "$ORIG_DIR" --fuzz=2 --no-backup-if-mismatch -f -p1 -E < "$TARGET_PATCH_ABS/$p_name" > "$GITHUB_WORKSPACE/apply_existing.log" 2>&1; then
+              echo "❌ 錯誤：目標既有補丁 ${p_name} 套用失敗！"
+              cat "$GITHUB_WORKSPACE/apply_existing.log"
+              mkdir -p "$GITHUB_WORKSPACE/rejects"
+              cp "$GITHUB_WORKSPACE/apply_existing.log" "$GITHUB_WORKSPACE/rejects/"
+              (cd "$ORIG_DIR" && find . -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/rejects/" \;)
+              exit 1
+            fi
+          done < "$EXISTING_LIST"
 
-          # 2. 使用 OpenWrt 標準格式執行 dry quilt refresh（隔離系統 quiltrc）
+          if ! patch -d "$ORIG_DIR" --fuzz=2 --no-backup-if-mismatch -f -p1 -E < "$GITHUB_WORKSPACE/base_saenguine_7672.patch" > "$GITHUB_WORKSPACE/apply_base.log" 2>&1; then
+            echo "❌ 錯誤：base_saenguine_7672.patch 套用至 ${TARGET_ID} 發生衝突（請下載 debug-rejects artifact 檢視 .rej）！"
+            cat "$GITHUB_WORKSPACE/apply_base.log"
+            mkdir -p "$GITHUB_WORKSPACE/rejects"
+            cp "$GITHUB_WORKSPACE/apply_base.log" "$GITHUB_WORKSPACE/rejects/"
+            (cd "$ORIG_DIR" && find . -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/rejects/" \;)
+            exit 1
+          fi
+          echo "✅ [1/3] 基準對照組建立完成（既有 ${EXISTING_COUNT} 支 + base SAEnguine 套用成功）"
+
+          # 2. 使用 OpenWrt 標準 quilt 參數：原封不動 push 既有補丁，僅 push 並 refresh 新增的 PR 補丁
           cat > "$QUILTRC" <<'EOF'
           QUILT_PATCHES=patches
           QUILT_PC=.pc
@@ -299,84 +268,90 @@ jobs:
 
           unpack_target "$QUILT_DIR"
           mkdir -p "$QUILT_DIR/patches"
-          cp -a "$PATCH_DIR"/*.patch "$QUILT_DIR/patches/"
-          find "$QUILT_DIR/patches" -maxdepth 1 -type f -name '*.patch' -printf '%f\n' | LC_ALL=C sort > "$QUILT_DIR/patches/series"
+          while IFS= read -r p_name; do
+            cp -a "$TARGET_PATCH_ABS/$p_name" "$QUILT_DIR/patches/$p_name"
+          done < "$EXISTING_LIST"
+          cp -f "$GITHUB_WORKSPACE/base_saenguine_7672.patch" "$QUILT_DIR/patches/$NEW_PATCH_NAME"
+
+          cp -f "$EXISTING_LIST" "$QUILT_DIR/patches/series"
+          echo "$NEW_PATCH_NAME" >> "$QUILT_DIR/patches/series"
 
           (
             cd "$QUILT_DIR"
-            while IFS= read -r patch_name; do
-              echo "=== Quilt push & refresh: ${patch_name} ==="
-              quilt --quiltrc "$QUILTRC" push
-              quilt --quiltrc "$QUILTRC" refresh
-            done < patches/series
-          )
+            while IFS= read -r p_name; do
+              quilt --quiltrc "$QUILTRC" push >/dev/null
+            done < "$EXISTING_LIST"
 
-          # 將 refresh 完成的 0 fuzz / 0 offset 補丁寫回 patches-7673/
-          cp -f "$QUILT_DIR/patches"/*.patch "$PATCH_DIR/"
-          echo "✅ [2/3] 全部 ${ORIG_COUNT} 支 patch 已完成 OpenWrt 標準格式 dry quilt refresh"
-
-          # 3. 嚴格驗證：全新解壓並強制 --fuzz=0 且不得出現任何 offset，最後與基準對照組位元級比對
-          unpack_target "$VERIFY_DIR"
-          VERIFY_COUNT=0
-          for f in "$PATCH_DIR"/*.patch; do
-            echo "=== Strict Verify (fuzz=0, offset=0): $(basename "$f") ==="
-            OUT=$(patch -d "$VERIFY_DIR" --fuzz=0 --no-backup-if-mismatch -f -p1 -E < "$f" 2>&1)
-            echo "$OUT"
-            if grep -qE "(with fuzz [0-9]+|offset -?[0-9]+ lines?|Hunk #[0-9]+ FAILED|saving rejects)" <<< "$OUT"; then
-              echo "❌ 錯誤：$(basename "$f") 在 refresh 後仍有 fuzz/offset/失敗訊息！"
+            echo "=== Quilt push & refresh ONLY: ${NEW_PATCH_NAME} ==="
+            quilt --quiltrc "$QUILTRC" push
+            REFRESH_OUT=$(quilt --quiltrc "$QUILTRC" refresh 2>&1)
+            echo "$REFRESH_OUT"
+            if grep -qi "Warning:" <<< "$REFRESH_OUT"; then
+              echo "❌ 錯誤：quilt refresh 產生警告，請修正格式後再提交！"
               exit 1
             fi
-            VERIFY_COUNT=$((VERIFY_COUNT + 1))
-          done
+          )
 
-          [ "$VERIFY_COUNT" -eq "$ORIG_COUNT" ] || { echo "❌ 錯誤：驗證數量不符（${VERIFY_COUNT} vs ${ORIG_COUNT}）"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/refreshed_patch"
+          cp -f "$QUILT_DIR/patches/$NEW_PATCH_NAME" "$GITHUB_WORKSPACE/refreshed_patch/$NEW_PATCH_NAME"
+          echo "✅ [2/3] 目標 ${TARGET_ID} 專屬 ${NEW_PATCH_NAME} 已完成 dry quilt refresh（未改動任何既有補丁）"
+
+          # 3. 嚴格驗證：套用目標未改動的既有補丁後，強制 --fuzz=0 套用新版 PR 補丁並比對位元級 C 原碼一致
+          unpack_target "$VERIFY_DIR"
+          while IFS= read -r p_name; do
+            patch -d "$VERIFY_DIR" --fuzz=2 --no-backup-if-mismatch -f -p1 -E < "$TARGET_PATCH_ABS/$p_name" >/dev/null
+          done < "$EXISTING_LIST"
+
+          echo "=== Strict Verify (fuzz=0, offset=0): ${NEW_PATCH_NAME} ===" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+          STRICT_OUT=$(patch -d "$VERIFY_DIR" --fuzz=0 --no-backup-if-mismatch -f -p1 -E < "$GITHUB_WORKSPACE/refreshed_patch/$NEW_PATCH_NAME" 2>&1)
+          echo "$STRICT_OUT" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+
+          if grep -qE "(with fuzz [0-9]+|offset -?[0-9]+ lines?|Hunk #[0-9]+ FAILED|saving rejects|Warning:)" <<< "$STRICT_OUT"; then
+            echo "❌ 錯誤：${NEW_PATCH_NAME} 在嚴格驗證階段仍有 fuzz / offset / 警告 / 失敗！"
+            exit 1
+          fi
+
           diff -ruN "$ORIG_DIR" "$VERIFY_DIR" || { echo "❌ 錯誤：refresh 後產生的 C 原始碼與基準對照組存在差異！"; exit 1; }
-          echo "✅ [3/3] 嚴格驗證全數通過：${VERIFY_COUNT} 支 patch 均為 fuzz=0、offset=0，且最終 C 原始碼 100% 位元級一致！"
+          echo "✅ [3/3] 嚴格驗證全數通過：${NEW_PATCH_NAME} 在 ${TARGET_ID} 上達 fuzz=0、offset=0、0 warning，且最終 C 原始碼 100% 位元級一致！" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
 
-      - name: Package refreshed patches-7673, PR file, MD5 and Diff
+      - name: Package PR-ready patch, diff and report
         id: package
         run: |
           FILE_DATE=$(date +"%Y%m%d_%H%M%S")
-          RELEASE_TAG="Patches-7673_7672_$(date +"%Y.%m.%d-%H%M%S")"
-          EXPORT_DIR="$GITHUB_WORKSPACE/export_patches"
-          ZIP_NAME="patches-7673_mt7986_7672_${FILE_DATE}.zip"
+          RELEASE_TAG="PR-SAEnguine_${TARGET_ID}_$(date +"%Y.%m.%d-%H%M%S")"
+          EXPORT_DIR="$GITHUB_WORKSPACE/export_${TARGET_ID}"
 
           mkdir -p "$EXPORT_DIR"
-          cp -a openwrt/package/mtk/drivers/mt_wifi/patches-7673 "$EXPORT_DIR/patches-7673"
+          cp -f "$GITHUB_WORKSPACE/refreshed_patch/$NEW_PATCH_NAME" "$EXPORT_DIR/$NEW_PATCH_NAME"
+          cp -f "$GITHUB_WORKSPACE/verify_report.txt" "$EXPORT_DIR/verify_report.txt"
           cp -f "$GITHUB_WORKSPACE/patch_diff_logic.txt" "$EXPORT_DIR/patch_diff_logic.txt"
 
-          # 獨立匯出一份已重編號的單檔（0 fuzz / 0 offset），方便直接對 Yuzhii0718/patches-7672 發 PR
-          cp -f "$EXPORT_DIR/patches-7673/022-fix-saenguine.patch" "$EXPORT_DIR/024-fix-saenguine.patch"
-
-          # 產生 refresh 後的完整 diff 統計與 MD5、純淨壓縮包
-          {
-            echo "=== Upstream Commit ==="
-            git -C openwrt log -n 1 --oneline
-            echo ""
-            echo "=== Git Diff Stat After Dry Quilt Refresh ==="
-            git -C openwrt diff --stat package/mtk/drivers/mt_wifi/patches-7673/
-          } > "$EXPORT_DIR/quilt_refresh_stat.txt"
+          # 產生「相對於 hanwckf 基準移植版」的 diff，方便一眼檢視該 repo 順序帶來的實際差異
+          set +e
+          diff -u "$GITHUB_WORKSPACE/base_saenguine_7672.patch" "$EXPORT_DIR/$NEW_PATCH_NAME" > "$EXPORT_DIR/diff_vs_base.txt"
+          DIFF_RC=$?
+          set -e
+          [ "$DIFF_RC" -le 1 ] || { echo "❌ 錯誤：diff 執行異常 (rc=$DIFF_RC)"; exit 1; }
 
           cd "$EXPORT_DIR"
-          find patches-7673 -maxdepth 1 -type f -printf '%p\0' | LC_ALL=C sort -z | xargs -0 -r md5sum > md5sum.txt
-          zip -r "$ZIP_NAME" patches-7673
+          md5sum "$NEW_PATCH_NAME" > md5sum.txt
 
-          PATCH_COUNT=$(find patches-7673 -maxdepth 1 -type f -name '*.patch' | wc -l)
+          TARGET_COMMIT=$(git -C "$GITHUB_WORKSPACE/target_repo" log -n 1 --oneline)
+          UPSTREAM_COMMIT=$(git -C "$GITHUB_WORKSPACE/upstream_hanwckf" log -n 1 --oneline)
 
           {
-            echo "## 🧩 MT7986 patches-7673 (Refreshed for 7.6.7.2 — Zero Fuzz / Zero Offset)"
-            echo "- Upstream Repo: \`${REPO_URL}\` (\`${REPO_BRANCH}\`)"
-            echo "- Upstream Commit: \`$(git -C "$GITHUB_WORKSPACE/openwrt" log -n 1 --oneline)\`"
-            echo "- Verified Target Tarball: \`mt79xx_20231229-4012a0.tar.xz\`"
-            echo "- Verification: All **${PATCH_COUNT}** patches dry \`quilt refresh\`ed (\`-p ab --no-timestamps --no-index\`), re-applied with \`patch --fuzz=0\` (0 fuzz, 0 offset), and verified byte-for-byte identical via \`diff -ruN\`."
-            echo "- Backport Logic Changes (see \`patch_diff_logic.txt\`):"
-            echo "  - \`022-fix-saenguine.patch\` (backported \`pmf.c\` & \`sae.c\`; duplicate \`sae.c\` blocks cleanly merged by \`quilt\`; stripped trailing whitespace in \`ap_mgmt_assoc.c\`)"
-            echo "  - \`037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch\` (backported \`sta/sanity.c\`)"
-            echo "  - \`038-fix-rrm-snprintf-read-overflow.patch\` (backported \`rrm.c\`)"
-            echo "  - \`040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch\` (removed; 7.6.7.2 already retains target code)"
-            echo "  - \`041-fix-cmm_data-header-translated-port-security.patch\` (backported \`cmm_data.c\`)"
-            echo "- PR-Ready Single File: \`024-fix-saenguine.patch\` (identical to refreshed \`022-fix-saenguine.patch\`, pre-renumbered for \`patches-7672/\`)"
-            echo "- Archive: \`${ZIP_NAME}\` (extracts cleanly to \`patches-7673/\`)"
+            echo "## 🧩 PR-Ready SAEnguine Patch for \`${TARGET_ID}\` (\`mt_wifi\` v7.6.7.2)"
+            echo "- Target Repo: \`${TARGET_REPO_URL}\` (\`${TARGET_REPO_BRANCH}\`)"
+            echo "- Target Commit: \`${TARGET_COMMIT}\`"
+            echo "- Target Path: \`${TARGET_PATCH_DIR}/${NEW_PATCH_NAME}\`"
+            echo "- Upstream Source: \`${UPSTREAM_REPO_URL}\` (\`${UPSTREAM_COMMIT}\`)"
+            echo "- Verification: Untouched target \`patches-7672/\` pushed first; **only** \`${NEW_PATCH_NAME}\` refreshed via \`quilt\` (\`-p ab --no-timestamps --no-index\`), re-applied with \`patch --fuzz=0\` (**0 fuzz, 0 offset, 0 warnings**), and verified **byte-for-byte identical** via \`diff -ruN\`."
+            echo "- Included Files:"
+            echo "  - \`${NEW_PATCH_NAME}\`: Ready to copy directly into \`${TARGET_PATCH_DIR}/\` for PR."
+            echo "  - \`verify_report.txt\`: Target commit, tarball SHA256, and strict \`--fuzz=0\` apply log."
+            echo "  - \`diff_vs_base.txt\`: Unified diff comparing this repo-specific refreshed patch against the unrefreshed 7.6.7.2 backport."
+            echo "  - \`patch_diff_logic.txt\`: Exact 7.6.7.3 -> 7.6.7.2 backport logic diff from upstream."
+            echo "  - \`md5sum.txt\`: MD5 checksum of \`${NEW_PATCH_NAME}\`."
           } > "$GITHUB_WORKSPACE/release.txt"
 
           echo "EXPORT_DIR=$EXPORT_DIR" >> "$GITHUB_ENV"
@@ -384,14 +359,14 @@ jobs:
           echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
           echo "status=success" >> "$GITHUB_OUTPUT"
 
-      - name: Upload patches to Artifacts
+      - name: Upload PR patch to Artifacts
         uses: actions/upload-artifact@v4
         if: steps.package.outputs.status == 'success' && !cancelled()
         with:
-          name: patches-7673_mt7986_7672_${{ env.FILE_DATE }}
+          name: pr-saenguine-${{ matrix.id }}-${{ env.FILE_DATE }}
           path: ${{ env.EXPORT_DIR }}
 
-      - name: Upload patches to Release
+      - name: Upload PR patch to Release
         uses: softprops/action-gh-release@v2
         if: steps.package.outputs.status == 'success' && !cancelled()
         with:
@@ -399,11 +374,20 @@ jobs:
           make_latest: "false"
           body_path: release.txt
           files: |
-            ${{ env.EXPORT_DIR }}/*.zip
-            ${{ env.EXPORT_DIR }}/024-fix-saenguine.patch
+            ${{ env.EXPORT_DIR }}/${{ matrix.new_patch }}
+            ${{ env.EXPORT_DIR }}/verify_report.txt
+            ${{ env.EXPORT_DIR }}/diff_vs_base.txt
             ${{ env.EXPORT_DIR }}/patch_diff_logic.txt
-            ${{ env.EXPORT_DIR }}/quilt_refresh_stat.txt
             ${{ env.EXPORT_DIR }}/md5sum.txt
-            ${{ env.EXPORT_DIR }}/patches-7673/*.patch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload failure debug logs and .rej files
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-rejects-${{ matrix.id }}-${{ github.run_number }}
+          path: |
+            rejects/
+            verify_report.txt
+          if-no-files-found: ignore
