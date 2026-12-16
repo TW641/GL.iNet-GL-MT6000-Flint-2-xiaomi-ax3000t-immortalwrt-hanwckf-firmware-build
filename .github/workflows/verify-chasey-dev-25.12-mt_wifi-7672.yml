@@ -1,0 +1,452 @@
+name: Verify chasey-dev 25.12 mt_wifi 7.6.7.2 (Kernel 6.12)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "Target repo URL (default: chasey-dev upstream, or your fork URL)"
+        required: true
+        default: "https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git"
+        type: string
+      repo_branch:
+        description: "Target branch (default: 25.12, or your PR branch)"
+        required: true
+        default: "25.12"
+        type: string
+
+env:
+  UPSTREAM_HANWCKF_URL: https://github.com/hanwckf/immortalwrt-mt798x.git
+  UPSTREAM_HANWCKF_BRANCH: openwrt-21.02
+  NEW_PATCH_NAME: 040-fix-saenguine.patch
+  TZ: Asia/Taipei
+
+jobs:
+  verify:
+    name: Verify mt_wifi 7.6.7.2 Compile on 25.12 (Kernel 6.12)
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Free disk space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: false
+
+      - name: Initialize build environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.eu.org/init_build_environment.sh)'
+          sudo apt-get install -y -qq quilt kmod
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /srcdir
+          sudo chown "$USER:$GROUPS" /srcdir
+
+      - name: Clone target repo (25.12)
+        working-directory: /srcdir
+        env:
+          TARGET_REPO_URL: ${{ inputs.repo_url }}
+          TARGET_REPO_BRANCH: ${{ inputs.repo_branch }}
+        run: |
+          df -hT "$PWD"
+          git clone --depth=1 --single-branch -b "$TARGET_REPO_BRANCH" "$TARGET_REPO_URL" openwrt
+          ln -sf /srcdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate minimal GL-MT6000 + mt_wifi 7.6.7.2 config
+        run: |
+          cd openwrt
+
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          # 1. 自動偵測 glinet_gl-mt6000 所屬 subtarget（相容 25.12 filogic 或 21.02 mt7986）
+          mediatek_dir = Path("target/linux/mediatek")
+          valid_subtargets = {p.parent.name for p in mediatek_dir.glob("*/target.mk")}
+          subtarget = None
+          for mk in sorted((mediatek_dir / "image").glob("*.mk")):
+              text = mk.read_text(encoding="utf-8", errors="ignore")
+              if re.search(r"define\s+Device/glinet_gl-mt6000\b", text):
+                  if mk.stem in valid_subtargets:
+                      subtarget = mk.stem
+                      break
+          assert subtarget, f"❌ 無法於 target/linux/mediatek/image/*.mk 找到 glinet_gl-mt6000（候選 subtarget: {sorted(valid_subtargets)}）"
+          print(f"✅ 偵測到 GL-MT6000 subtarget: mediatek/{subtarget}")
+
+          # 2. 掃描 mt_wifi 與 warp 的 Kconfig / Makefile，精準定位 7672 / 7673 切換符號與晶片／安全功能符號
+          def collect_kconfig_symbols(base_dir: Path):
+              syms = []
+              if not base_dir.is_dir():
+                  return syms
+              for path in sorted(base_dir.rglob("*")):
+                  if not path.is_file():
+                      continue
+                  if path.name not in ("Makefile", "config.in", "Config.in", "Kconfig") and not path.name.endswith(".in"):
+                      continue
+                  content = path.read_text(encoding="utf-8", errors="ignore")
+                  for m in re.finditer(r"^\s*(?:menu)?config\s+([A-Za-z0-9_]+)\b", content, re.M):
+                      sym = m.group(1)
+                      if sym not in syms:
+                          syms.append(sym)
+              return syms
+
+          mt_wifi_syms = collect_kconfig_symbols(Path("package/mtk/drivers/mt_wifi"))
+          warp_syms = collect_kconfig_symbols(Path("package/mtk/drivers/warp"))
+          all_syms = list(dict.fromkeys(mt_wifi_syms + warp_syms))
+
+          syms_7672 = [s for s in mt_wifi_syms if "7672" in s]
+          syms_7673 = [s for s in mt_wifi_syms if "7673" in s]
+          assert syms_7672, f"❌ 在 package/mtk/drivers/mt_wifi 中找不到任何 7672 Kconfig 符號！掃描到的符號: {mt_wifi_syms[:30]}"
+          print(f"✅ 偵測到 mt_wifi 7672 符號: {syms_7672}")
+          print(f"✅ 偵測到 mt_wifi 7673 符號: {syms_7673}")
+
+          warp_7672 = [s for s in warp_syms if "7672" in s]
+          warp_7673 = [s for s in warp_syms if "7673" in s]
+          if warp_7672:
+              print(f"✅ 偵測到 warp 7672 符號: {warp_7672}（停用 {warp_7673}）")
+
+          # 3. 嘗試從目標 repo 自帶的 defconfig（若有）提取 MTK 驅動專用預設值，不帶入 LuCI/第三方套件
+          mtk_defconfig_lines = []
+          defconfig_dir = Path("defconfig")
+          if defconfig_dir.is_dir():
+              candidates = sorted(defconfig_dir.glob("*mt7986*.config")) + sorted(defconfig_dir.glob("*mt6000*.config")) + sorted(defconfig_dir.glob("*filogic*.config"))
+              for cand in candidates:
+                  text = cand.read_text(encoding="utf-8", errors="ignore")
+                  if "MT_WIFI" in text or "mt_wifi" in text:
+                      print(f"ℹ️ 參考目標 repo 驅動範本 {cand} 內的 MTK 驅動參數")
+                      for line in text.splitlines():
+                          if re.match(r"^(CONFIG_MTK_|# CONFIG_MTK_|CONFIG_WARP_|# CONFIG_WARP_|CONFIG_WIFI_|# CONFIG_WIFI_)", line):
+                              if "7673" not in line and "mt7981" not in line.lower():
+                                  mtk_defconfig_lines.append(line)
+                      break
+
+          # 4. 組合最小化驗證 .config（精準鎖定 GL-MT6000 + kmod-mt_wifi + 7.6.7.2 + 被修補檔案對應的安全功能）
+          cfg_lines = [
+              "CONFIG_TARGET_mediatek=y",
+              f"CONFIG_TARGET_mediatek_{subtarget}=y",
+              f"CONFIG_TARGET_mediatek_{subtarget}_DEVICE_glinet_gl-mt6000=y",
+              "CONFIG_PACKAGE_kmod-mt_wifi=y",
+          ]
+          cfg_lines.extend(mtk_defconfig_lines)
+
+          # 強制啟用 MT7986 晶片與 SAEnguine 16 支 C 檔所涵蓋之安全協定開關（若 Kconfig 存在該符號）
+          feature_patterns = [
+              r"FIRST_IF_MT7986$",
+              r"DOT11_SAE_SUPPORT$",
+              r"DOT11W_PMF_SUPPORT$",
+              r"OWE_SUPPORT$",
+              r"WNM_SUPPORT$",
+              r"DOT11R_FT_SUPPORT$",
+              r"DOT11K_RRM_SUPPORT$",
+              r"PASSPOINT_R2$",
+              r"MBO_SUPPORT$",
+              r"WSC_AP_SUPPORT$",
+              r"WSC_V2_SUPPORT$",
+              r"HDR_TRANS_RX_SUPPORT$",
+          ]
+          enabled_features = []
+          for sym in all_syms:
+              if any(re.search(pat, sym) for pat in feature_patterns):
+                  cfg_lines.append(f"CONFIG_{sym}=y")
+                  enabled_features.append(sym)
+          print(f"✅ 嘗試啟用的安全/晶片功能符號 ({len(enabled_features)}): {enabled_features}")
+
+          # 最後強制鎖定 7672（覆蓋所有先前行）
+          for sym in syms_7673 + warp_7673:
+              cfg_lines.append(f"# CONFIG_{sym} is not set")
+          for sym in syms_7672 + warp_7672:
+              cfg_lines.append(f"CONFIG_{sym}=y")
+
+          Path(".config").write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+          Path(".detected_7672_syms").write_text("\n".join(syms_7672) + "\n", encoding="utf-8")
+          Path(".detected_7673_syms").write_text("\n".join(syms_7673) + "\n", encoding="utf-8")
+          EOF
+
+          make defconfig
+
+          # 嚴格防呆驗證 .config 結果
+          grep -q '^CONFIG_PACKAGE_kmod-mt_wifi=y$' .config || { echo "❌ 錯誤：CONFIG_PACKAGE_kmod-mt_wifi 未生效"; exit 1; }
+          while IFS= read -r sym; do
+            [ -n "$sym" ] || continue
+            grep -q "^CONFIG_${sym}=y$" .config || { echo "❌ 錯誤：7672 符號 CONFIG_${sym} 未在 .config 生效！"; exit 1; }
+          done < .detected_7672_syms
+          while IFS= read -r sym; do
+            [ -n "$sym" ] || continue
+            ! grep -q "^CONFIG_${sym}=y$" .config || { echo "❌ 錯誤：7673 符號 CONFIG_${sym} 仍處於啟用狀態！"; exit 1; }
+          done < .detected_7673_syms
+
+          {
+            echo "=== Target Repo Commit ==="
+            git log -n 1 --oneline
+            echo ""
+            echo "=== Kernel Version Config ==="
+            grep -E "LINUX_6_|KERNEL_PATCHVER" target/linux/mediatek/Makefile .config 2>/dev/null || true
+            echo ""
+            echo "=== Effective mt_wifi / warp .config ==="
+            grep -E "^CONFIG_(TARGET_mediatek|PACKAGE_kmod-mt_wifi|PACKAGE_kmod-warp|PACKAGE_kmod-wifi|MTK_|MT_WIFI|WARP_)" .config || true
+          } | tee audit_trace.txt
+
+          rm -f .detected_7672_syms .detected_7673_syms
+          echo "✅ 最小化 GL-MT6000 + mt_wifi 7.6.7.2 設定與防呆驗證全數通過！"
+
+      - name: Download mt_wifi 7.6.7.2 tarball and minimal dependencies
+        run: |
+          cd openwrt
+          make package/mtk/drivers/mt_wifi/download V=s
+          make download -j8
+          find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
+
+          # 確認目標 Makefile 實際下載的是 7.6.7.2 壓縮包
+          ls -lh dl/mt79xx_* 2>/dev/null || true
+          [ -n "$(find dl -maxdepth 1 -type f -name 'mt79xx_20231229-4012a0*' -print -quit)" ] || {
+            echo "❌ 錯誤：dl/ 內找不到預期的 7.6.7.2 壓縮包 (mt79xx_20231229-4012a0*)"
+            exit 1
+          }
+
+      - name: Ensure 040-fix-saenguine.patch is present in patches-7672
+        run: |
+          cd openwrt
+          PATCH_DIR="package/mtk/drivers/mt_wifi/patches-7672"
+          TARGET_PATCH="$PATCH_DIR/$NEW_PATCH_NAME"
+          [ -d "$PATCH_DIR" ] || { echo "❌ 錯誤：找不到 $PATCH_DIR"; exit 1; }
+
+          if [ -f "$TARGET_PATCH" ]; then
+            echo "ℹ️ 偵測到目標分支已包含 $TARGET_PATCH，直接以該 PR 分支檔案進行編譯驗證！" | tee -a audit_trace.txt
+            exit 0
+          fi
+
+          echo "ℹ️ 目標分支尚未包含 $TARGET_PATCH，從上游 hanwckf 自動向下移植並於 25.12 patches-7672/ 上執行 dry quilt refresh..." | tee -a audit_trace.txt
+
+          TMP_WORK=$(mktemp -d)
+          trap 'rm -rf "$TMP_WORK"' EXIT
+
+          git clone --depth=1 --single-branch -b "$UPSTREAM_HANWCKF_BRANCH" "$UPSTREAM_HANWCKF_URL" "$TMP_WORK/hanwckf"
+
+          python3 - "$TMP_WORK/hanwckf/package/mtk/drivers/mt_wifi/patches-7673/022-fix-saenguine.patch" "$TMP_WORK/base_saenguine_7672.patch" <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          src = Path(sys.argv[1])
+          dst = Path(sys.argv[2])
+          assert src.is_file(), f"❌ 找不到上游補丁：{src}"
+          text = src.read_text(encoding="utf-8")
+
+          old_pmf_pattern = re.compile(
+              r"@@ -908,7 \+908,7 @@ INT PMF_RobustFrameClassify\(\n"
+              r" \t\t\tif \(frame_len < \(octet_idx \+ 1\)\)\n"
+              r" \t\t\t\treturn NORMAL_FRAME;\n"
+              r" ?\n"
+              r"-\t\t\tCategory = \(UCHAR\) \(pHdr->Octet\[\(pHdr->FC\.Order \? 4 : 0\)\]\);\n"
+              r"\+\t\t\tCategory = \(UCHAR\)\(pHdr->Octet\[\(pHdr->FC\.Order \? 4 : 0\)\] & 0x7F\);\n"
+              r" ?\n"
+              r" \t\t\tswitch \(Category\) \{\n"
+              r" \t\t\t/\* Refer to IEEE 802\.11w Table7-24 \*/"
+          )
+          new_pmf = (
+              "@@ -902,7 +902,7 @@ INT PMF_RobustFrameClassify(\n"
+              " \tcase SUBTYPE_ACTION: {\n"
+              " \t\tif  ((IsRx == FALSE)\n"
+              " \t\t\t || (IsRx && (pHdr->FC.Wep == 0))) {\n"
+              "-\t\t\tUCHAR Category = (UCHAR) (pHdr->Octet[(pHdr->FC.Order ? 4 : 0)]);\n"
+              "+\t\t\tUCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);\n"
+              " \n"
+              " \t\t\tswitch (Category) {\n"
+              " \t\t\t/* Refer to IEEE 802.11w Table7-24 */"
+          )
+          text, n1 = old_pmf_pattern.subn(lambda _: new_pmf, text, count=1)
+          assert n1 == 1, "❌ 找不到 pmf.c 對應的 patch 片段"
+
+          old_sae = (
+              " \t\t} else if (res == SAE_SILENTLY_DISCARDED) {\n"
+              " \t\t\tdelete_sae_instance(pSaeIns);\n"
+              "+\t\t\tpSaeIns = NULL;\n"
+              " \t\t\tgoto unfinished;"
+          )
+          new_sae = (
+              " \t\t} else if (res == SAE_SILENTLY_DISCARDED) {\n"
+              "-\t\t\tsae_set_retransmit_timer(pSaeIns);\n"
+              "+\t\t\tdelete_sae_instance(pSaeIns);\n"
+              "+\t\t\tpSaeIns = NULL;\n"
+              " \t\t\tgoto unfinished;"
+          )
+          assert old_sae in text, "❌ 找不到 sae.c 對應的 patch 片段"
+          text = text.replace(old_sae, new_sae, 1)
+
+          ws_pattern = re.compile(
+              r"(\+\t+IAPP_L2_Update_Frame_Send\(pAd, pEntry->Addr, pEntry->wdev->wdev_idx\);\n)"
+              r"\+[ \t]+\n"
+              r"(\+\t+MTWF_DBG\(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,)"
+          )
+          text, n_ws = ws_pattern.subn(r"\1+\n\2", text, count=1)
+          assert n_ws == 1, "❌ 找不到 ap_mgmt_assoc.c 尾端空白片段"
+
+          if not text.endswith("\n"):
+              text += "\n"
+
+          dst.write_text(text, encoding="utf-8", newline="\n")
+          print("✅ 基礎 7.6.7.2 移植完成")
+          EOF
+
+          # 以目標 repo 實際下載到的 7.6.7.2 tarball 執行 dry quilt refresh（只 refresh 040，不動 001-039）
+          TARBALL=$(find dl -maxdepth 1 -type f -name 'mt79xx_20231229-4012a0*' | head -n 1)
+          QUILT_DIR="$TMP_WORK/quilt_tree"
+          QUILTRC="$TMP_WORK/quiltrc"
+          EXISTING_LIST="$TMP_WORK/existing.list"
+          mkdir -p "$QUILT_DIR/patches"
+
+          export LC_ALL=C
+          find "$PATCH_DIR" -maxdepth 1 -type f -name '*.patch' -printf '%f\n' | LC_ALL=C sort > "$EXISTING_LIST"
+
+          xzcat "$TARBALL" | tar -C "$QUILT_DIR" -xf -
+          if [ -d package/mtk/drivers/mt_wifi/src ]; then
+            cp -fpR package/mtk/drivers/mt_wifi/src/. "$QUILT_DIR"
+          fi
+
+          cat > "$QUILTRC" <<'EOF'
+          QUILT_PATCHES=patches
+          QUILT_PC=.pc
+          QUILT_PATCH_OPTS="--fuzz=2"
+          QUILT_DIFF_OPTS="-p"
+          QUILT_REFRESH_ARGS="-p ab --no-timestamps --no-index"
+          EOF
+
+          while IFS= read -r p_name; do
+            cp -a "$PATCH_DIR/$p_name" "$QUILT_DIR/patches/$p_name"
+          done < "$EXISTING_LIST"
+          cp -f "$TMP_WORK/base_saenguine_7672.patch" "$QUILT_DIR/patches/$NEW_PATCH_NAME"
+          cp -f "$EXISTING_LIST" "$QUILT_DIR/patches/series"
+          echo "$NEW_PATCH_NAME" >> "$QUILT_DIR/patches/series"
+
+          (
+            cd "$QUILT_DIR"
+            while IFS= read -r p_name; do
+              quilt --quiltrc "$QUILTRC" push >/dev/null
+            done < "$EXISTING_LIST"
+            quilt --quiltrc "$QUILTRC" push
+            REFRESH_OUT=$(quilt --quiltrc "$QUILTRC" refresh 2>&1)
+            echo "$REFRESH_OUT"
+            if grep -qi "Warning:" <<< "$REFRESH_OUT"; then
+              echo "❌ 錯誤：quilt refresh 出現警告"
+              exit 1
+            fi
+          )
+
+          cp -f "$QUILT_DIR/patches/$NEW_PATCH_NAME" "$TARGET_PATCH"
+          echo "✅ 已生成並寫入 $TARGET_PATCH" | tee -a audit_trace.txt
+
+      - name: Build tools, toolchain and Linux 6.12 kernel
+        run: |
+          cd openwrt
+          set -o pipefail
+          make tools/install -j"$(nproc)" 2>&1 | tee build_base.log || make tools/install -j1 V=s 2>&1 | tee -a build_base.log
+          make toolchain/install -j"$(nproc)" 2>&1 | tee -a build_base.log || make toolchain/install -j1 V=s 2>&1 | tee -a build_base.log
+          make target/linux/compile -j"$(nproc)" 2>&1 | tee -a build_base.log || make target/linux/compile -j1 V=s 2>&1 | tee -a build_base.log
+
+      - name: Build package dependencies (warp, wifi_utility, mt_wifi)
+        run: |
+          cd openwrt
+          set -o pipefail
+          make package/compile -j"$(nproc)" 2>&1 | tee build_packages.log || make package/compile -j1 V=s 2>&1 | tee -a build_packages.log
+
+      - name: Strictly verify clean mt_wifi 7.6.7.2 prepare & Kernel 6.12 compile
+        id: verify_mt_wifi
+        run: |
+          cd openwrt
+          set -o pipefail
+
+          # 單獨對 mt_wifi 執行 clean -> prepare -> compile (V=s)，取得純淨可稽核日誌
+          make package/mtk/drivers/mt_wifi/clean V=s
+          make package/mtk/drivers/mt_wifi/prepare V=s 2>&1 | tee mt_wifi_prepare.log
+          make package/mtk/drivers/mt_wifi/compile -j"$(nproc)" V=s 2>&1 | tee mt_wifi_compile.log || make package/mtk/drivers/mt_wifi/compile -j1 V=s 2>&1 | tee -a mt_wifi_compile.log
+
+          # 1. 驗證 OpenWrt 建置系統確實套用了 patches-7672/040-fix-saenguine.patch 且 0 fuzz / 0 offset
+          python3 - "$NEW_PATCH_NAME" <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          patch_name = sys.argv[1]
+          log = Path("mt_wifi_prepare.log").read_text(encoding="utf-8", errors="ignore").splitlines()
+
+          start_idx = None
+          for i, line in enumerate(log):
+              if "patches-7672" in line and patch_name in line:
+                  start_idx = i
+                  break
+
+          assert start_idx is not None, f"❌ mt_wifi_prepare.log 中找不到 patches-7672/{patch_name} 套用紀錄！請確認是否誤用 patches-7673。"
+
+          section = [log[start_idx]]
+          for line in log[start_idx + 1:]:
+              if re.match(r"^(Applying |touch |make\[)", line):
+                  break
+              section.append(line)
+
+          section_text = "\n".join(section)
+          print("=== Extracted Apply Log for patches-7672/" + patch_name + " ===")
+          print(section_text)
+
+          bad = re.search(r"(with fuzz [0-9]+|offset -?[0-9]+ lines?|Hunk #[0-9]+ FAILED|saving rejects|Patch failed)", section_text)
+          assert bad is None, f"❌ patches-7672/{patch_name} 在 OpenWrt prepare 階段出現異常：{bad.group(0)}"
+          print(f"✅ 確認 OpenWrt 建置系統以 0 fuzz / 0 offset 套用 patches-7672/{patch_name}！")
+          EOF
+
+          # 2. 驗證產出實體 mt_wifi.ko 並記錄 Kernel 6.12 vermagic 與 16 支修補檔案的 .o 編譯覆蓋率
+          MT_WIFI_KO=$(find build_dir -type f -name 'mt_wifi.ko' | head -n 1)
+          [ -n "$MT_WIFI_KO" ] || { echo "❌ 錯誤：build_dir 中找不到編譯產出的 mt_wifi.ko！"; exit 1; }
+
+          {
+            echo ""
+            echo "=== Built Kernel Module (mt_wifi.ko) ==="
+            ls -lh "$MT_WIFI_KO"
+            md5sum "$MT_WIFI_KO"
+            modinfo "$MT_WIFI_KO" | grep -E "^(filename|vermagic|depends|license):" || modinfo "$MT_WIFI_KO"
+            echo ""
+            echo "=== Compiled .o Coverage for 16 SAEnguine-Patched C Files ==="
+            for obj in \
+              ap_mlme.o mlme.o ap_mgmt_assoc.o mgmt_entrytb.o bn_lib.o cmm_wpa.o \
+              crypt_biginteger.o pmf.o sae.o owe.o wnm.o cmm_data.o \
+              ap_ftkd.o gas.o cmm_sanity.o rrm_sanity.o; do
+              FOUND=$(find build_dir -type f -path '*mt_wifi*' -name "$obj" | head -n 1)
+              if [ -n "$FOUND" ]; then
+                echo "  [COMPILED]     $obj -> $FOUND"
+              else
+                echo "  [NOT COMPILED] $obj (check Kconfig feature flags)"
+              fi
+            done
+          } | tee -a audit_trace.txt
+
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verification logs and patch (Artifacts only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-chasey-dev-25.12-mt_wifi-7672-run-${{ github.run_number }}
+          path: |
+            openwrt/audit_trace.txt
+            openwrt/mt_wifi_prepare.log
+            openwrt/mt_wifi_compile.log
+            openwrt/build_packages.log
+            openwrt/build_base.log
+            openwrt/.config
+            openwrt/package/mtk/drivers/mt_wifi/patches-7672/040-fix-saenguine.patch
+            openwrt/build_dir/**/*.rej
+          if-no-files-found: ignore
