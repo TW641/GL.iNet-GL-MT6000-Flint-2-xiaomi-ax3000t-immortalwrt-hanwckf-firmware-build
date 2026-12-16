@@ -1,4 +1,4 @@
-name: Build ImmortalWrt (Flint 2 Yuzhii0718)
+name: Build ImmortalWrt (Flint 2 - Yuzhii0718)
 
 on:
   workflow_dispatch:
@@ -6,14 +6,16 @@ on:
 env:
   REPO_URL: https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf.git
   REPO_BRANCH: openwrt-21.02
+  HANWCKF_FALLBACK_COMMIT: 07a9d298f2bba66b1e274bf4b8b1949d920ad8d1
   TZ: Asia/Taipei
   CONFIG_FILE: .config
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
+  RELEASE_PREFIX: ImmortalWrt_Flint2_Yuzhii0718_
 
 jobs:
   build:
-    name: Build Firmware
+    name: Build Firmware (Yuzhii0718)
     runs-on: ubuntu-22.04
 
     permissions:
@@ -32,111 +34,379 @@ jobs:
           swap-storage: false
 
       - name: Checkout
-        uses: actions/checkout@main
+        uses: actions/checkout@v4
 
       - name: Initialization environment
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.eu.org/init_build_environment.sh)'
+          sudo apt-get install -y -qq kmod xz-utils
           sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
           sudo timedatectl set-timezone "$TZ"
           sudo mkdir -p /srcdir
-          sudo chown $USER:$GROUPS /srcdir
+          sudo chown "$USER:$GROUPS" /srcdir
 
       - name: Clone source code
         working-directory: /srcdir
         run: |
-          df -hT $PWD
-          git clone $REPO_URL -b $REPO_BRANCH openwrt
-          ln -sf /srcdir/openwrt $GITHUB_WORKSPACE/openwrt
+          df -hT "$PWD"
+          git clone "$REPO_URL" -b "$REPO_BRANCH" openwrt
+          ln -sf /srcdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
       - name: Load custom feeds
         run: |
           cd openwrt
-          [ -e "$GITHUB_WORKSPACE/$DIY_P1_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH" && "$GITHUB_WORKSPACE/$DIY_P1_SH"
+          if [ -e "$GITHUB_WORKSPACE/$DIY_P1_SH" ]; then
+            chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
+            "$GITHUB_WORKSPACE/$DIY_P1_SH"
+          fi
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Load custom config
         run: |
-          [ -e files ] && mv files openwrt/files
-          
+          if [ -e files ]; then
+            mv files openwrt/files
+          fi
+
           cd openwrt
-          
-          # 1. 將 mt_wifi 與 warp 的底層壓縮包指向 7.6.7.2 版本（沿用現有 patches-7673 與 7673 殼）
-          sed -i 's/mt79xx_20250408-705eb4.tar.xz/mt79xx_20231229-4012a0.tar.xz/g' package/mtk/drivers/mt_wifi/Makefile
+          mkdir -p dl
+
+          # 0. 防禦未來 7.6.7.2 壓縮包被刪除：若 dl/ 缺失則優先從 git 歷史或固定上游 commit 還原
+          for tb in mt79xx_20231229-4012a0.tar.xz warp_20231229-5f71ec.tar.xz; do
+            if [ ! -f "dl/$tb" ]; then
+              echo "ℹ️ dl/$tb 不存在，嘗試從 git 歷史還原..."
+              DEL_COMMIT=$(git log -n 1 --diff-filter=D --format=%H -- "dl/$tb" || true)
+              if [ -n "$DEL_COMMIT" ] && git cat-file -e "${DEL_COMMIT}^:dl/$tb" 2>/dev/null; then
+                git show "${DEL_COMMIT}^:dl/$tb" > "dl/$tb"
+                echo "✅ 已從 git 歷史 (${DEL_COMMIT}^) 還原 dl/$tb"
+              else
+                echo "ℹ️ git 歷史未命中，改從 hanwckf@${HANWCKF_FALLBACK_COMMIT} 下載 dl/$tb..."
+                curl -fsSL --retry 3 --retry-delay 2 \
+                  "https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/${HANWCKF_FALLBACK_COMMIT}/dl/$tb" \
+                  -o "dl/$tb"
+                echo "✅ 已從上游固定提交下載 dl/$tb"
+              fi
+            fi
+            xz -t "dl/$tb" || { echo "❌ 錯誤：dl/$tb 壓縮檔校驗失敗"; exit 1; }
+          done
+
+          # 1. 將 mt_wifi 與 warp 的底層壓縮包指向 7.6.7.2 版本（沿用 7673 殼，未來移除 7672 選項仍可編譯）
+          sed -i 's/mt79xx_20250408-705eb4\.tar\.xz/mt79xx_20231229-4012a0.tar.xz/g; s/20250408-705eb4/20231229-4012a0/g' package/mtk/drivers/mt_wifi/Makefile
           sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
-          
+
+          # 偵測目前生效的 7673 補丁目錄（相容 patches-7673 或未來改名為 patches）
+          if [ -d package/mtk/drivers/mt_wifi/patches-7673 ]; then
+            ACTIVE_PATCH_DIR="package/mtk/drivers/mt_wifi/patches-7673"
+          elif [ -d package/mtk/drivers/mt_wifi/patches ]; then
+            ACTIVE_PATCH_DIR="package/mtk/drivers/mt_wifi/patches"
+          else
+            echo "❌ 錯誤：找不到 package/mtk/drivers/mt_wifi/patches-7673 或 patches"
+            exit 1
+          fi
+          echo "ACTIVE_PATCH_DIR=$ACTIVE_PATCH_DIR"
+
+          # 1.1 確保 SAEnguine 補丁存在並向下移植適配 7.6.7.2（若 Yuzhii0718 尚未同步上游則自動補入）
+          SAENGUINE_PATCH=$(find "$ACTIVE_PATCH_DIR" -maxdepth 1 -type f -name '*saenguine*.patch' | sort | head -n 1 || true)
+          if [ -z "$SAENGUINE_PATCH" ]; then
+            if [ ! -e "$ACTIVE_PATCH_DIR/022-fix-saenguine.patch" ] && [ -z "$(find "$ACTIVE_PATCH_DIR" -maxdepth 1 -type f -name '022-*.patch' -print -quit)" ]; then
+              SAENGUINE_PATCH="$ACTIVE_PATCH_DIR/022-fix-saenguine.patch"
+            else
+              SAENGUINE_PATCH="$ACTIVE_PATCH_DIR/022a-fix-saenguine.patch"
+            fi
+            echo "ℹ️ $ACTIVE_PATCH_DIR 尚未包含 SAEnguine 補丁，自動自 hanwckf@${HANWCKF_FALLBACK_COMMIT} 引入至 $SAENGUINE_PATCH"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/${HANWCKF_FALLBACK_COMMIT}/package/mtk/drivers/mt_wifi/patches-7673/022-fix-saenguine.patch" \
+              -o "$SAENGUINE_PATCH"
+          fi
+
+          python3 - "$SAENGUINE_PATCH" <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8")
+
+          # 修復 1：pmf.c（對齊 7.6.7.2 語法，保留 UCHAR Category，僅套用 & 0x7F）
+          if "+\t\t\tUCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);" not in text:
+              old_pmf_pattern = re.compile(
+                  r"@@ -908,7 \+908,7 @@ INT PMF_RobustFrameClassify\(\n"
+                  r" \t\t\tif \(frame_len < \(octet_idx \+ 1\)\)\n"
+                  r" \t\t\t\treturn NORMAL_FRAME;\n"
+                  r" ?\n"
+                  r"-\t\t\tCategory = \(UCHAR\) \(pHdr->Octet\[\(pHdr->FC\.Order \? 4 : 0\)\]\);\n"
+                  r"\+\t\t\tCategory = \(UCHAR\)\(pHdr->Octet\[\(pHdr->FC\.Order \? 4 : 0\)\] & 0x7F\);\n"
+                  r" ?\n"
+                  r" \t\t\tswitch \(Category\) \{\n"
+                  r" \t\t\t/\* Refer to IEEE 802\.11w Table7-24 \*/"
+              )
+              new_pmf = (
+                  "@@ -902,7 +902,7 @@ INT PMF_RobustFrameClassify(\n"
+                  " \tcase SUBTYPE_ACTION: {\n"
+                  " \t\tif  ((IsRx == FALSE)\n"
+                  " \t\t\t || (IsRx && (pHdr->FC.Wep == 0))) {\n"
+                  "-\t\t\tUCHAR Category = (UCHAR) (pHdr->Octet[(pHdr->FC.Order ? 4 : 0)]);\n"
+                  "+\t\t\tUCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);\n"
+                  " \n"
+                  " \t\t\tswitch (Category) {\n"
+                  " \t\t\t/* Refer to IEEE 802.11w Table7-24 */"
+              )
+              text, n1 = old_pmf_pattern.subn(lambda _: new_pmf, text, count=1)
+              assert n1 == 1, f"❌ 找不到 {p.name} 中 pmf.c 對應的 patch 片段"
+
+          # 修復 2：sae.c Hunk #2（向下移植 delete_sae_instance + pSaeIns = NULL）
+          if "-\t\t\tsae_set_retransmit_timer(pSaeIns);" not in text:
+              old_sae = (
+                  " \t\t} else if (res == SAE_SILENTLY_DISCARDED) {\n"
+                  " \t\t\tdelete_sae_instance(pSaeIns);\n"
+                  "+\t\t\tpSaeIns = NULL;\n"
+                  " \t\t\tgoto unfinished;"
+              )
+              new_sae = (
+                  " \t\t} else if (res == SAE_SILENTLY_DISCARDED) {\n"
+                  "-\t\t\tsae_set_retransmit_timer(pSaeIns);\n"
+                  "+\t\t\tdelete_sae_instance(pSaeIns);\n"
+                  "+\t\t\tpSaeIns = NULL;\n"
+                  " \t\t\tgoto unfinished;"
+              )
+              assert old_sae in text, f"❌ 找不到 {p.name} 中 sae.c 對應的 patch 片段"
+              text = text.replace(old_sae, new_sae, 1)
+
+          # 修復 3：清理 ap_mgmt_assoc.c 空白行尾端多餘空白並補齊 EOF 換行
+          ws_pattern = re.compile(
+              r"(\+\t+IAPP_L2_Update_Frame_Send\(pAd, pEntry->Addr, pEntry->wdev->wdev_idx\);\n)"
+              r"\+[ \t]+\n"
+              r"(\+\t+MTWF_DBG\(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,)"
+          )
+          text = ws_pattern.sub(r"\1+\n\2", text, count=1)
+          if not text.endswith("\n"):
+              text += "\n"
+
+          p.write_text(text, encoding="utf-8", newline="\n")
+          print(f"✅ {p.name} 向下移植修復完成！")
+          EOF
+
+          # 1.2–1.5 動態依檔名後綴偵測並向下移植 037/038/040/041（相容編號偏移，若尚未同步則安全略過）
+          python3 - "$ACTIVE_PATCH_DIR" <<'EOF'
+          import sys
+          from pathlib import Path
+
+          patch_dir = Path(sys.argv[1])
+
+          # 1.2 fortify-warning-3-sta-sanity-memmove-overflow
+          matches_037 = sorted(patch_dir.glob("*fix-fortify-warning-3-sta-sanity-memmove-overflow.patch"))
+          if matches_037:
+              p = matches_037[0]
+              text = p.read_text(encoding="utf-8")
+              assert "NdisMoveMemory(&ie_list->rsnxe_ie_len, pEid, pEid->Len + 2);" in text, f"❌ {p.name} 原始內容與預期不符"
+              assert "NdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);" in text, f"❌ {p.name} 目標內容與預期不符"
+              new_patch = (
+                  "--- a/mt_wifi/embedded/sta/sanity.c\n"
+                  "+++ b/mt_wifi/embedded/sta/sanity.c\n"
+                  "@@ -375,5 +375,9 @@ BOOLEAN PeerAssocRspSanity(\n"
+                  " #endif /* DOT11R_FT_SUPPORT */\n"
+                  " \t\t\t/* Copy whole RSNXE context */\n"
+                  "-\t\t\tNdisMoveMemory(&ie_list->rsnxe_ie_len, pEid, pEid->Len + 2);\n"
+                  "+\t\t\tif ((pEid->Len + 2) <= sizeof(ie_list->rsnxe_ie))\n"
+                  "+\t\t\t\tNdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);\n"
+                  "+\t\t\telse\n"
+                  "+\t\t\t\tMTWF_DBG(NULL, DBG_CAT_CLIENT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
+                  "+\t\t\t\t\t\"No enough buffer size for ie_list->rsnxe_ie!\\n\");\n"
+                  " \t\t\tie_list->rsnxe_ie_len = pEid->Len + 2;\n"
+                  " \t\t\tbreak;\n"
+              )
+              p.write_text(new_patch, encoding="utf-8", newline="\n")
+              print(f"✅ {p.name} 向下移植修復完成！")
+          else:
+              print("ℹ️ 未發現 fortify-warning-3-sta-sanity 補丁，略過。")
+
+          # 1.3 rrm-snprintf-read-overflow
+          matches_038 = sorted(patch_dir.glob("*fix-rrm-snprintf-read-overflow.patch"))
+          if matches_038:
+              p = matches_038[0]
+              text = p.read_text(encoding="utf-8")
+              old_hunk2 = (
+                  "@@ -2649,7 +2649,7 @@ VOID RRM_PeerMeasureReqAction(\n"
+                  " \t\tmemcpy(&pBcnReqData->MeasureReqInfo_scan, &MeasureReqInfo, sizeof(MEASURE_REQ_INFO));\n"
+                  " \t\tmemcpy(pBcnReqData->Addr1Req, pFr->Hdr.Addr1, 6);\n"
+                  " \t\tmemcpy(pBcnReqData->Addr2Req, pFr->Hdr.Addr2, 6);\n"
+                  "-\t\tret = snprintf(pBcnReqData->ReqSsid, SsidLen+1, \"%s\", pSsid);\n"
+                  "+\t\tret = snprintf(pBcnReqData->ReqSsid, sizeof(pBcnReqData->ReqSsid), \"%.*s\", SsidLen, pSsid);\n"
+                  " \t\tif (os_snprintf_error(sizeof(pBcnReqData->ReqSsid), ret)) {\n"
+                  " \t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR, \"%s : snprintf error\\n\", __func__);\n"
+                  " \t\t\treturn;"
+              )
+              new_hunk2 = (
+                  "@@ -2590,7 +2590,7 @@ VOID RRM_PeerMeasureReqAction(\n"
+                  " \t\tScanTab = get_scan_tab_by_wdev(pAd, wdev);\n"
+                  " \t\tif (!ScanTab)\n"
+                  " \t\t\treturn;\n"
+                  "-\t\tret = snprintf(ssidbuf, sizeof(ssidbuf), \"%s\", pSsid);\n"
+                  "+\t\tret = snprintf(ssidbuf, sizeof(ssidbuf), \"%.*s\", SsidLen, pSsid);\n"
+                  " \t\tif (os_snprintf_error(sizeof(ssidbuf), ret)) {\n"
+                  " \t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR, \"%s : snprintf error\\n\", __func__);\n"
+                  " \t\t\treturn;"
+              )
+              assert old_hunk2 in text, f"❌ 找不到 {p.name} 中 RRM_PeerMeasureReqAction 對應片段"
+              text = text.replace(old_hunk2, new_hunk2, 1)
+              if not text.endswith("\n"):
+                  text += "\n"
+              p.write_text(text, encoding="utf-8", newline="\n")
+              print(f"✅ {p.name} 向下移植修復完成！")
+          else:
+              print("ℹ️ 未發現 rrm-snprintf-read-overflow 補丁，略過。")
+
+          # 1.4 ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie（7.6.7.2 本身已具備目標行為，安全移除）
+          matches_040 = sorted(patch_dir.glob("*ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch"))
+          if matches_040:
+              p = matches_040[0]
+              text = p.read_text(encoding="utf-8")
+              hunk_count = sum(1 for line in text.splitlines() if line.startswith("@@ "))
+              assert hunk_count == 1, f"❌ {p.name} 包含 {hunk_count} 個 hunk（預期僅 1 個），請人工確認"
+              assert "-\t\t\tif (eid_ptr->Len > MAX_LEN_OF_SUPPORTED_CHL || (eid_ptr->Len % 2)) {" in text, f"❌ {p.name} 刪除行與預期不符"
+              assert "+\t\t\tif (eid_ptr->Len % 2) {" in text, f"❌ {p.name} 新增行與預期不符"
+              p.unlink()
+              print(f"✅ {p.name} 已驗證為 7.6.7.3→7.6.7.2 還原修補，已安全移除！")
+          else:
+              print("ℹ️ 未發現 oversized-supported-channels-ie 補丁，略過。")
+
+          # 1.5 fix-cmm_data-header-translated-port-security
+          matches_041 = sorted(patch_dir.glob("*fix-cmm_data-header-translated-port-security.patch"))
+          if matches_041:
+              p = matches_041[0]
+              text = p.read_text(encoding="utf-8")
+              hunk_count = sum(1 for line in text.splitlines() if line.startswith("@@ "))
+              assert hunk_count == 1, f"❌ {p.name} 包含 {hunk_count} 個 hunk（預期僅 1 個），請人工確認"
+              assert "pSrcEntry = MacTableLookup(pAd, pRxBlk->Addr2);" in text, f"❌ {p.name} 原始內容與預期不符"
+              assert "tr_entry = &tr_ctl->tr_entry[pEntry->wcid];" in text, f"❌ {p.name} 目標內容與預期不符"
+              marker = "--- a/mt_wifi/embedded/common/cmm_data.c\n"
+              idx = text.find(marker)
+              assert idx != -1, f"❌ 找不到 {p.name} 的 diff 標頭"
+              header = text[:idx]
+              new_diff = (
+                  "--- a/mt_wifi/embedded/common/cmm_data.c\n"
+                  "+++ b/mt_wifi/embedded/common/cmm_data.c\n"
+                  "@@ -6751,5 +6751,26 @@\n"
+                  " VOID rx_802_3_data_frm_announce(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *pEntry, RX_BLK *pRxBlk, struct wifi_dev *wdev)\n"
+                  " {\n"
+                  "+\tBOOLEAN eth_frame = FALSE;\n"
+                  "+\tUCHAR *pData = pRxBlk->pData;\n"
+                  "+\tUINT data_len = pRxBlk->DataSize;\n"
+                  "+\tUCHAR wdev_idx = wdev->wdev_idx;\n"
+                  " \tFRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;\n"
+                  " \n"
+                  "+\tif (pEntry && pEntry->Sst == SST_ASSOC) {\n"
+                  "+\t\tstruct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;\n"
+                  "+\t\tSTA_TR_ENTRY *tr_entry;\n"
+                  "+\n"
+                  "+\t\t/*\n"
+                  "+\t\t * Header translation reconstructs Addr2 as the frame source, so the old\n"
+                  "+\t\t * code used it to look up the source STA. That hash lookup can miss and\n"
+                  "+\t\t * duplicates the RX-WCID lookup. pEntry is already the peer selected for\n"
+                  "+\t\t * this RX WCID, so use it to keep port security bound to the RX peer.\n"
+                  "+\t\t */\n"
+                  "+\t\ttr_entry = &tr_ctl->tr_entry[pEntry->wcid];\n"
+                  "+\t\tif ((tr_entry->PortSecured != WPA_802_1X_PORT_SECURED) &&\n"
+                  "+\t\t\t!RTMPCheckWPAframe(pAd, pEntry, pData, data_len, wdev_idx, eth_frame)) {\n"
+                  "+\t\t\tRELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);\n"
+                  "+\t\t\treturn;\n"
+                  "+\t\t}\n"
+                  "+\t}\n"
+                  " \tif (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC   &&\t(FC->Type == FC_TYPE_DATA)) {\n"
+              )
+              p.write_text(header + new_diff, encoding="utf-8", newline="\n")
+              print(f"✅ {p.name} 向下移植修復完成！")
+          else:
+              print("ℹ️ 未發現 cmm_data-header-translated-port-security 補丁，略過。")
+          EOF
+
           # 2. 載入官方 MT7986 完整設定範本並疊加你的自訂 .config（清除殘留 MT7981 干擾）
           cp -f defconfig/mt7986-ax6000.config .config
-          [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ] && cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
-          sed -i '/MT7981/d' .config
-          
+          if [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
+            cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
+          fi
+          sed -i '/mt7981/Id' .config
+
           # 3. 執行自訂 diy-part2.sh（放在載入 defconfig 之後，避免設定被覆蓋）
-          [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ] && chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH" && "$GITHUB_WORKSPACE/$DIY_P2_SH"
-          
+          if [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ]; then
+            chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH"
+            "$GITHUB_WORKSPACE/$DIY_P2_SH"
+          fi
+
           # 4. 鎖定只編譯 GL-MT6000
           sed -i '/CONFIG_TARGET_mediatek/d' .config
           sed -i '/CONFIG_TARGET_DEVICE/d' .config
           sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
-          
+
           echo "CONFIG_TARGET_mediatek=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986=y" >> .config
           echo "CONFIG_TARGET_mediatek_mt7986_DEVICE_glinet_gl-mt6000=y" >> .config
-          
-          # 5. 鎖定驅動版本 7673 並將射頻韌體切回滿血的 20240823
+
+          # 5. 鎖定驅動 7673 殼、WARP 晶片 mt7986、關閉低記憶體壓縮，並切回滿血 20240823 射頻韌體
           sed -i '/CONFIG_MTK_MT_WIFI_DRIVER_VERSION_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_MT7986_/d' .config
           sed -i '/CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986/d' .config
-          
+          sed -i '/CONFIG_WARP_CHIPSET/d' .config
+          sed -i '/CONFIG_MTK_MEMORY_SHRINK/d' .config
+
           echo 'CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' >> .config
           echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' >> .config
-          
+          echo 'CONFIG_WARP_CHIPSET="mt7986"' >> .config
+          echo '# CONFIG_MTK_MEMORY_SHRINK is not set' >> .config
+          echo '# CONFIG_MTK_MEMORY_SHRINK_AGGRESS is not set' >> .config
+
           # 6. 展開最終設定
           make defconfig
-          
-          # 7. 【嚴格驗證與逆向追溯報告生成（最大化驗證）】
-          echo "=== [1/5] 原始碼基準 Commit 追溯 ===" | tee audit_trace.txt
+
+          # 7. 【嚴格驗證與逆向追溯報告生成】
+          echo "=== [1/5] 原始碼基準 Commit 追溯 (Yuzhii0718 / 21.02) ===" | tee audit_trace.txt
           git log -n 1 --oneline | tee -a audit_trace.txt
-          
-          echo -e "\n=== [2/5] Makefile 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
-          git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile | tee -a audit_trace.txt
-          
+
+          echo -e "\n=== [2/5] Makefile 與向下移植 Patch 修改前後 Git Diff 追溯 ===" | tee -a audit_trace.txt
+          git status --short package/mtk/drivers/mt_wifi/ package/mtk/drivers/warp/ | tee -a audit_trace.txt
+          git diff package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile "$ACTIVE_PATCH_DIR" | tee -a audit_trace.txt
+
           echo -e "\n=== [3/5] Kconfig 射頻韌體定義與實體檔案 MD5 驗證 ===" | tee -a audit_trace.txt
           grep -C 4 'MTK_MT_WIFI_MT7986_20240823' package/mtk/drivers/mt_wifi/config.in | tee -a audit_trace.txt || true
-          find package/mtk/drivers/mt_wifi -type f -name "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
-          
-          echo -e "\n=== [4/5] dl/ 實體壓縮包與射頻韌體檔案搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
-          find dl -maxdepth 2 -type f \( -name "*20231229*" -o -name "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
-          
+          find package/mtk -type f -path "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
+
+          echo -e "\n=== [4/5] dl/ 實體壓縮包搜尋與 MD5 驗證 ===" | tee -a audit_trace.txt
+          find dl -maxdepth 2 -type f \( -name "*20231229*" -o -path "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
+
           echo -e "\n=== [5/5] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
-          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH" .config | tee -a audit_trace.txt
-          
+          grep -E "CONFIG_TARGET_mediatek_mt7986_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET|MTK_MEMORY_SHRINK" .config | tee -a audit_trace.txt
+
           echo -e "\n=== [DIFF] 與官方 mt7986-ax6000.config 範本之差異比對 ===" | tee -a audit_trace.txt
-          # 1. 先將你已經做好的 .config 完整移走隔離（物理保護）
           mv .config .config.custom
-          
-          # 2. 用官方範本生成標準展開檔
           cp -f defconfig/mt7986-ax6000.config .config
           make defconfig >/dev/null 2>&1
           mv .config .config.official
-          
-          # 3. 立刻把你原本的 .config 原封不動還原回來
           mv .config.custom .config
-          
-          # 4. 進行純唯讀文字比對並清理暫存檔
           diff -u .config.official .config | grep -E "^[+-]CONFIG_" | tee -a audit_trace.txt || true
           rm -f .config.official
 
-          # 8. 【防呆驗證檢查】若任一關鍵檔案或設定未生效，立即報錯中斷編譯
+          # 8. 【防呆驗證檢查】
           [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
           [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
-          grep -q 'CONFIG_MTK_MT_WIFI_MT7986_20240823=y' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
-          grep -q 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
-          grep -q 'mt79xx_20231229-4012a0.tar.xz' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
+          [ -n "$(find "$ACTIVE_PATCH_DIR" -maxdepth 1 -type f -name '*saenguine*.patch' -print -quit)" ] || { echo "❌ 錯誤：缺少 SAEnguine 補丁"; exit 1; }
+          [ -z "$(find "$ACTIVE_PATCH_DIR" -maxdepth 1 -type f -name '*ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch' -print -quit)" ] || { echo "❌ 錯誤：冗餘的 oversized-supported-channels-ie 補丁尚未移除"; exit 1; }
+          P041=$(find "$ACTIVE_PATCH_DIR" -maxdepth 1 -type f -name '*fix-cmm_data-header-translated-port-security.patch' -print -quit || true)
+          if [ -n "$P041" ]; then
+            grep -Fqx '@@ -6751,5 +6751,26 @@' "$P041" || { echo "❌ 錯誤：041 補丁向下移植驗證失敗"; exit 1; }
+          fi
+          [ -n "$(find package/mtk dl -type f -path '*20240823*' -print -quit)" ] || { echo "❌ 錯誤：找不到 20240823 實體射頻韌體檔"; exit 1; }
+          grep -q '^CONFIG_MTK_MT_WIFI_MT7986_20240823=y$' .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
+          grep -q '^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"$' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
+          grep -q '^CONFIG_WARP_CHIPSET="mt7986"$' .config || { echo "❌ 錯誤：WARP_CHIPSET 未鎖定為 mt7986"; exit 1; }
+          ! grep -q '^CONFIG_MTK_MEMORY_SHRINK=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK 未關閉"; exit 1; }
+          ! grep -q '^CONFIG_MTK_MEMORY_SHRINK_AGGRESS=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK_AGGRESS 未關閉"; exit 1; }
+          ! grep -qiE '^CONFIG_.*mt7981' .config || { echo "❌ 錯誤：.config 仍殘留已啟用的 mt7981 設定"; exit 1; }
+          grep -q '20231229-4012a0' package/mtk/drivers/mt_wifi/Makefile || { echo "❌ 錯誤：mt_wifi Makefile 替換失敗"; exit 1; }
+          grep -q '20231229-5f71ec' package/mtk/drivers/warp/Makefile || { echo "❌ 錯誤：warp Makefile 替換失敗"; exit 1; }
           echo "✅ 所有逆向追溯與防呆驗證全數通過！"
 
       - name: Download package
@@ -144,22 +414,41 @@ jobs:
         run: |
           cd openwrt
           make download -j8
-          find dl -size -1024c -exec ls -l {} \;
-          find dl -size -1024c -exec rm -f {} \;
+          find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
 
       - name: Compile the firmware
         id: compile
         run: |
           cd openwrt
           echo -e "$(nproc) thread compile"
-          
+
           set -o pipefail
-          make -j$(nproc) 2>&1 | tee build.log || make -j1 V=s 2>&1 | tee -a build.log
-          
-          echo "status=success" >> $GITHUB_OUTPUT
-          
-          echo "DEVICE_NAME=gl-mt6000" >> $GITHUB_ENV
-          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+          make -j"$(nproc)" 2>&1 | tee build.log || make -j1 V=s 2>&1 | tee -a build.log
+
+          # 編譯後驗證實體 mt_wifi.ko 與 16 支 SAEnguine 修補 C 檔覆蓋率
+          MT_WIFI_KO=$(find build_dir -type f -name 'mt_wifi.ko' | head -n 1 || true)
+          [ -n "$MT_WIFI_KO" ] || { echo "❌ 錯誤：找不到編譯產出的 mt_wifi.ko"; exit 1; }
+          {
+            echo ""
+            echo "=== [POST-BUILD] Built Kernel Module (mt_wifi.ko) ==="
+            ls -lh "$MT_WIFI_KO"
+            md5sum "$MT_WIFI_KO"
+            modinfo "$MT_WIFI_KO" | grep -E "^(filename|vermagic|depends|license):" || true
+            echo "=== [POST-BUILD] SAEnguine 16 Patched .o Coverage ==="
+            for obj in ap_mlme.o mlme.o ap_mgmt_assoc.o mgmt_entrytb.o bn_lib.o cmm_wpa.o crypt_biginteger.o pmf.o sae.o owe.o wnm.o cmm_data.o ap_ftkd.o gas.o cmm_sanity.o rrm_sanity.o; do
+              FOUND=$(find build_dir -type f -path '*mt_wifi*' -name "$obj" | head -n 1 || true)
+              if [ -n "$FOUND" ]; then
+                echo "  [COMPILED]     $obj"
+              else
+                echo "  [NOT COMPILED] $obj"
+              fi
+            done
+          } | tee -a audit_trace.txt
+
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          echo "DEVICE_NAME=Yuzhii0718_gl-mt6000" >> "$GITHUB_ENV"
+          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
       - name: Check space usage
         if: (!cancelled())
@@ -170,38 +459,51 @@ jobs:
         if: steps.compile.outputs.status == 'success' && !cancelled()
         run: |
           TARGET_DIR=$(ls -d openwrt/bin/targets/*/* | head -n 1)
-          
+
           cp openwrt/build.log "$TARGET_DIR/build.log"
           cp openwrt/audit_trace.txt "$TARGET_DIR/audit_trace.txt"
-          
+
           cd "$TARGET_DIR"
           rm -rf packages
-          
-          md5sum * > md5sum.txt
-          
-          zip -r ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}.zip ./*
-          
-          echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-          echo "status=success" >> $GITHUB_OUTPUT
+
+          find . -maxdepth 1 -type f ! -name 'md5sum.txt' -printf '%P\0' | sort -z | xargs -0 -r md5sum > md5sum.txt
+
+          zip -r "ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}.zip" ./*
+
+          echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
 
       - name: Upload firmware directory
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@v4
         if: steps.organize.outputs.status == 'success' && !cancelled()
         with:
           name: ImmortalWrt_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
+      - name: Upload failure debug logs and .rej files
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-failure-yuzhii0718-${{ github.run_number }}
+          path: |
+            openwrt/build.log
+            openwrt/audit_trace.txt
+            openwrt/build_dir/**/*.rej
+          if-no-files-found: ignore
+
       - name: Generate release tag
         id: tag
         if: steps.organize.outputs.status == 'success' && !cancelled()
         run: |
-          echo "release_tag=ImmortalWrt_Flint2_$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
-          touch release.txt
-          echo "## 🏥 ImmortalWrt - Flint 2 (GL-MT6000)" >> release.txt
-          echo "- Source: Yuzhii0718" >> release.txt
-          echo "- Target: MT7986 (eMMC)" >> release.txt
-          echo "- Package: ZIP (Includes Firmware + Log + MD5 + Audit Trace)" >> release.txt
-          echo "status=success" >> $GITHUB_OUTPUT
+          echo "release_tag=${RELEASE_PREFIX}$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
+          {
+            echo "## 🏥 ImmortalWrt - Flint 2 (GL-MT6000)"
+            echo "- Source: Yuzhii0718 (openwrt-21.02 / Linux 5.4)"
+            echo "- Wi-Fi Driver: mt_wifi 7.6.7.2 + fw-20240823 + SAEnguine fixes"
+            echo "- Target: MT7986 (eMMC)"
+            echo "- Package: ZIP (Includes Firmware + Log + MD5 + Audit Trace)"
+          } > release.txt
+          echo "status=success" >> "$GITHUB_OUTPUT"
 
       - name: Upload firmware to release
         id: release
@@ -222,11 +524,16 @@ jobs:
           retain_days: 7
           keep_minimum_runs: 3
 
-      - name: Remove old Releases
-        uses: dev-drprasad/delete-older-releases@v0.3.4
+      - name: Remove old Releases (Yuzhii0718 prefix only)
         if: steps.release.outputs.status == 'success' && !cancelled()
-        with:
-          keep_latest: 3
-          delete_tags: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            | jq -r --arg prefix "$RELEASE_PREFIX" \
+              '[.[] | select(.tagName | startswith($prefix))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
+            | while IFS= read -r old_tag; do
+                [ -n "$old_tag" ] || continue
+                echo "Deleting old release & tag: $old_tag"
+                gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+              done
