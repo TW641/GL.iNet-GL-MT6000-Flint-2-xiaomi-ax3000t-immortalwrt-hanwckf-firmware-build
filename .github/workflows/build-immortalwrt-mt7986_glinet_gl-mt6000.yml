@@ -76,7 +76,16 @@ jobs:
           assert old_sae in text, "❌ 找不到 sae.c 對應的 patch 片段"
           text = text.replace(old_sae, new_sae, 1)
 
-          # 修復 3：補齊檔案結尾換行，消除 middle of line 警告
+          # 修復 3：清除上游原補丁在 ap_mgmt_assoc.c 新增空白行殘留的尾端空白，消除 quilt trailing whitespace 警告
+          ws_pattern = re.compile(
+              r"(\+\t+IAPP_L2_Update_Frame_Send\(pAd, pEntry->Addr, pEntry->wdev->wdev_idx\);\n)"
+              r"\+[ \t]+\n"
+              r"(\+\t+MTWF_DBG\(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,)"
+          )
+          text, n_ws = ws_pattern.subn(r"\1+\n\2", text, count=1)
+          assert n_ws == 1, "❌ 找不到 ap_mgmt_assoc.c 尾端空白片段"
+
+          # 修復 4：補齊檔案結尾換行，消除 middle of line 警告
           if not text.endswith("\n"):
               text += "\n"
 
@@ -168,7 +177,7 @@ jobs:
           assert "+\t\t\tif (eid_ptr->Len % 2) {" in text, "❌ 040 patch 新增行與預期不符"
 
           p.unlink()
-          print("✅ 040-ap_mgmt_assoc patch 已驗證為 7.6.7.3→7.6.7.2 還原修補，已安全移除！")
+          print("✅ 040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch 已驗證為 7.6.7.3→7.6.7.2 還原修補，已安全移除！")
           EOF
 
           # 1.5 向下移植修復 patches-7673/041-fix-cmm_data-header-translated-port-security.patch 以適配 7.6.7.2
@@ -361,10 +370,10 @@ jobs:
             echo "- Verified Target Tarball: \`mt79xx_20231229-4012a0.tar.xz\`"
             echo "- Verification: All **${PATCH_COUNT}** patches dry \`quilt refresh\`ed (\`-p ab --no-timestamps --no-index\`), re-applied with \`patch --fuzz=0\` (0 fuzz, 0 offset), and verified byte-for-byte identical via \`diff -ruN\`."
             echo "- Backport Logic Changes (see \`patch_diff_logic.txt\`):"
-            echo "  - \`022-fix-saenguine.patch\` (backported \`pmf.c\` & \`sae.c\`; duplicate \`sae.c\` blocks cleanly merged by \`quilt\`)"
+            echo "  - \`022-fix-saenguine.patch\` (backported \`pmf.c\` & \`sae.c\`; duplicate \`sae.c\` blocks cleanly merged by \`quilt\`; stripped trailing whitespace in \`ap_mgmt_assoc.c\`)"
             echo "  - \`037-fix-fortify-warning-3-sta-sanity-memmove-overflow.patch\` (backported \`sta/sanity.c\`)"
             echo "  - \`038-fix-rrm-snprintf-read-overflow.patch\` (backported \`rrm.c\`)"
-            echo "  - \`040-ap_mgmt_assoc-...\` (removed; 7.6.7.2 already retains target code)"
+            echo "  - \`040-ap_mgmt_assoc-dont-reject-oversized-supported-channels-ie.patch\` (removed; 7.6.7.2 already retains target code)"
             echo "  - \`041-fix-cmm_data-header-translated-port-security.patch\` (backported \`cmm_data.c\`)"
             echo "- PR-Ready Single File: \`024-fix-saenguine.patch\` (identical to refreshed \`022-fix-saenguine.patch\`, pre-renumbered for \`patches-7672/\`)"
             echo "- Archive: \`${ZIP_NAME}\` (extracts cleanly to \`patches-7673/\`)"
