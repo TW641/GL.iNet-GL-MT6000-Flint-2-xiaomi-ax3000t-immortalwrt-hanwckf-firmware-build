@@ -19,7 +19,8 @@ on:
 
 env:
   DEV_ID: chasey-dev
-  DEV_DISPLAY: chasey-dev (25.12)
+  DEV_DISPLAY: chasey-dev
+  IMMORTALWRT_SERIES: "25.12"
   REPO_URL: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
   REPO_BRANCH: "25.12"
   PINNED_COMMIT: 6b6cb49719cc3ec228ee373fe767ddf48c525a70
@@ -34,6 +35,7 @@ env:
   PATCH_BUNDLE_TAG_INPUT: ${{ inputs.patch_bundle_tag || 'auto' }}
   TZ: Asia/Taipei
   CONFIG_FILE: .config
+  CONFIG_FILE_2512: .config.2512
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
 
@@ -182,7 +184,7 @@ jobs:
           echo "PATCH_COUNT=${PATCH_COUNT}" >> "$GITHUB_ENV"
           echo "✅ 模組化補丁包套用與雙層 SHA256 校驗完成：${RESOLVED_PATCH_TAG}（共 ${PATCH_COUNT} 支補丁）"
 
-          # 2. 自動偵測 chasey-dev 官方 MT7986 範本並疊加自訂 .config（清除殘留 MT7981 干擾）
+          # 2. 自動偵測 chasey-dev 官方 MT7986 範本並疊加自訂設定（優先採用 .config.2512，否則兼容 .config 並防範 21.02 Lua Wi-Fi 套件衝突）
           BASE_DEFCONFIG=""
           for cand in defconfig/mt7986-gl-mt6000.config defconfig/mt7986-ax6000.config defconfig/mt7986.config; do
             if [ -f "$cand" ]; then
@@ -198,8 +200,34 @@ jobs:
           if [ -n "$BASE_DEFCONFIG" ]; then
             cp -f "$BASE_DEFCONFIG" .config
           fi
-          if [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
+
+          ACTIVE_USER_CONFIG=""
+          if [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE_2512" ]; then
+            ACTIVE_USER_CONFIG="$CONFIG_FILE_2512"
+            cat "$GITHUB_WORKSPACE/$CONFIG_FILE_2512" >> .config
+          elif [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
+            ACTIVE_USER_CONFIG="$CONFIG_FILE (21.02 compat-filtered)"
             cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
+            # 移除 21.02 舊版 Lua mtwifi-cfg / iwinfo，避免與 25.12 原生 mtwifi-cfg-ucode + luci-app-mtwifi-cfg 衝突導致無 Wi-Fi 管理頁
+            sed -i -E \
+              -e '/^(# )?CONFIG_PACKAGE_mtwifi-cfg(=| is not set)/d' \
+              -e '/^(# )?CONFIG_PACKAGE_datconf-lua(=| is not set)/d' \
+              -e '/^(# )?CONFIG_PACKAGE_iwinfo(=| is not set)/d' \
+              -e '/^(# )?CONFIG_PACKAGE_luci-app-mtwifi-cfg(=| is not set)/d' \
+              -e '/^(# )?CONFIG_PACKAGE_luci-i18n-mtwifi-cfg-zh-cn(=| is not set)/d' \
+              -e '/^(# )?CONFIG_PACKAGE_mtwifi-cfg-ucode(=| is not set)/d' \
+              -e '/^(# )?CONFIG_PACKAGE_iwinfo-ucode(=| is not set)/d' \
+              -e '/^(# )?CONFIG_PACKAGE_ucode-mod-iwinfo(=| is not set)/d' \
+              .config
+            if [ -n "$BASE_DEFCONFIG" ] && grep -q 'CONFIG_PACKAGE_mtwifi-cfg-ucode=y' "$BASE_DEFCONFIG"; then
+              {
+                echo 'CONFIG_PACKAGE_mtwifi-cfg-ucode=y'
+                echo 'CONFIG_PACKAGE_luci-app-mtwifi-cfg=y'
+                echo 'CONFIG_PACKAGE_luci-i18n-mtwifi-cfg-zh-cn=y'
+                echo 'CONFIG_PACKAGE_iwinfo-ucode=y'
+                echo 'CONFIG_PACKAGE_ucode-mod-iwinfo=y'
+              } >> .config
+            fi
           fi
           sed -i '/mt7981/Id' .config
 
@@ -209,7 +237,7 @@ jobs:
             "$GITHUB_WORKSPACE/$DIY_P2_SH"
           fi
 
-          # 4. 自動偵測 GL-MT6000 所屬子目標（mt7986 或 filogic）並鎖定單機編譯
+          # 4. 自動偵測 GL-MT6000 所屬子目標（filogic / mt7986）並鎖定單機編譯
           MTK_SUBTARGET=$(grep -rl 'define Device/glinet_gl-mt6000' target/linux/mediatek/image/*.mk | head -n 1 | xargs -r basename -s .mk)
           [ -n "$MTK_SUBTARGET" ] || { echo "❌ 錯誤：無法在 target/linux/mediatek/image/*.mk 找到 glinet_gl-mt6000"; exit 1; }
           echo "MTK_SUBTARGET=${MTK_SUBTARGET}" >> "$GITHUB_ENV"
@@ -222,7 +250,7 @@ jobs:
           echo "CONFIG_TARGET_mediatek_${MTK_SUBTARGET}=y" >> .config
           echo "CONFIG_TARGET_mediatek_${MTK_SUBTARGET}_DEVICE_glinet_gl-mt6000=y" >> .config
 
-          # 5. 自動從 Kconfig 精準鎖定原生 7672 驅動、滿血 20240823 射頻韌體、WARP mt7986 並關閉低記憶體壓縮
+          # 5. 自動從 Kconfig 精準鎖定原生 7672 驅動、滿血 20240823 射頻韌體、MT7986 介面與 WARP 並關閉低記憶體壓縮
           DRV_7672_SYM=$(grep -oE '^[[:space:]]*config[[:space:]]+[A-Za-z0-9_]*7672[A-Za-z0-9_]*' package/mtk/drivers/mt_wifi/config.in | awk '{print $2}' | head -n 1 || true)
           DRV_7673_SYM=$(grep -oE '^[[:space:]]*config[[:space:]]+[A-Za-z0-9_]*7673[A-Za-z0-9_]*' package/mtk/drivers/mt_wifi/config.in | awk '{print $2}' | head -n 1 || true)
           FW_20240823_SYM=$(grep -oE '^[[:space:]]*config[[:space:]]+[A-Za-z0-9_]*MT7986[A-Za-z0-9_]*20240823[A-Za-z0-9_]*' package/mtk/drivers/mt_wifi/config.in | awk '{print $2}' | head -n 1 || true)
@@ -256,7 +284,8 @@ jobs:
             echo "Commit: ${SOURCE_COMMIT_ONELINE} (${SOURCE_FULL_SHA})"
             echo "Linux Kernel: ${KERNEL_VERSION}"
             echo "Resolved Subtarget: mediatek/${MTK_SUBTARGET}"
-            echo "Base Defconfig: ${BASE_DEFCONFIG:-none (custom .config only)}"
+            echo "Base Defconfig: ${BASE_DEFCONFIG:-none}"
+            echo "User Config Overlay: ${ACTIVE_USER_CONFIG:-none}"
             echo ""
             echo "=== [2/6] 模組化補丁包追溯 ==="
             echo "Patch Repo: https://github.com/${PATCH_REPO}"
@@ -275,7 +304,10 @@ jobs:
           find package/mtk -type f -path "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt || true
 
           echo -e "\n=== [5/6] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
-          grep -E "CONFIG_TARGET_mediatek_${MTK_SUBTARGET}_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET|MTK_MEMORY_SHRINK|7672|7673|20240823" .config | tee -a audit_trace.txt
+          grep -E "CONFIG_TARGET_mediatek_${MTK_SUBTARGET}_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET|MTK_MEMORY_SHRINK|mtwifi-cfg|7672|7673|20240823" .config | tee -a audit_trace.txt
+
+          echo -e "\n=== [5.5/6] filogic 統一子目標下 mt7981 符號透明度稽核 ===" | tee -a audit_trace.txt
+          grep -iE '^CONFIG_.*mt7981' .config | tee -a audit_trace.txt || echo "(none)" | tee -a audit_trace.txt
 
           if [ -n "$BASE_DEFCONFIG" ]; then
             echo -e "\n=== [DIFF] 與官方 ${BASE_DEFCONFIG} 範本之差異比對 ===" | tee -a audit_trace.txt
@@ -288,13 +320,15 @@ jobs:
             rm -f .config.official
           fi
 
-          # 8. 【防呆驗證檢查（編譯前）】若任一關鍵補丁內容或 Kconfig 設定未生效，立即報錯中斷
+          # 8. 【防呆驗證檢查（編譯前）】若任一關鍵補丁內容、Kconfig 或 25.12 Wi-Fi UI 套件未生效，立即報錯中斷
           [ -f "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/036-fix-make-pointer-to-int-without-cast.patch" ] || { echo "❌ 錯誤：缺少 Kernel 6.12 必備的 036 patch"; exit 1; }
           grep -Fq 'UCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/040-fix-saenguine.patch" || { echo "❌ 錯誤：040 SAEnguine pmf.c 修復缺失"; exit 1; }
           grep -Fq 'pSaeIns = NULL;' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/040-fix-saenguine.patch" || { echo "❌ 錯誤：040 SAEnguine sae.c 修復缺失"; exit 1; }
           grep -Fq 'tr_entry = &tr_ctl->tr_entry[pEntry->wcid];' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/041-fix-cmm_data-header-translated-port-security.patch" || { echo "❌ 錯誤：041 埠安全向下移植驗證失敗"; exit 1; }
           ! grep -Fq 'MacTableLookup(pAd, pRxBlk->Addr2)' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/041-fix-cmm_data-header-translated-port-security.patch" || { echo "❌ 錯誤：041 仍含 7.6.7.3 舊上下文"; exit 1; }
           grep -q "^CONFIG_TARGET_mediatek_${MTK_SUBTARGET}_DEVICE_glinet_gl-mt6000=y$" .config || { echo "❌ 錯誤：GL-MT6000 目標未生效"; exit 1; }
+          grep -q '^CONFIG_MTK_FIRST_IF_MT7986=y$' .config || { echo "❌ 錯誤：MTK_FIRST_IF_MT7986 未生效"; exit 1; }
+          grep -q '^CONFIG_WARP_CHIPSET="mt7986"$' .config || { echo "❌ 錯誤：WARP_CHIPSET 未鎖定為 mt7986"; exit 1; }
           grep -q "^CONFIG_${DRV_7672_SYM}=y$" .config || { echo "❌ 錯誤：7672 驅動版本未生效"; exit 1; }
           if [ -n "$DRV_7673_SYM" ]; then
             ! grep -q "^CONFIG_${DRV_7673_SYM}=y$" .config || { echo "❌ 錯誤：7673 驅動版本未關閉"; exit 1; }
@@ -302,10 +336,19 @@ jobs:
           if [ -n "$FW_20240823_SYM" ]; then
             grep -q "^CONFIG_${FW_20240823_SYM}=y$" .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
           fi
+          grep -q '^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"$' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
+          if [ -n "$BASE_DEFCONFIG" ] && grep -q 'CONFIG_PACKAGE_luci-app-mtwifi-cfg=y' "$BASE_DEFCONFIG"; then
+            grep -q '^CONFIG_PACKAGE_luci-app-mtwifi-cfg=y$' .config || { echo "❌ 錯誤：25.12 LuCI Wi-Fi 管理介面 (luci-app-mtwifi-cfg) 未生效"; exit 1; }
+            grep -q '^CONFIG_PACKAGE_mtwifi-cfg-ucode=y$' .config || { echo "❌ 錯誤：25.12 mtwifi-cfg-ucode 未生效"; exit 1; }
+          fi
           ! grep -q '^CONFIG_MTK_MEMORY_SHRINK=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK 未關閉"; exit 1; }
           ! grep -q '^CONFIG_MTK_MEMORY_SHRINK_AGGRESS=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK_AGGRESS 未關閉"; exit 1; }
-          ! grep -qiE '^CONFIG_.*mt7981' .config || { echo "❌ 錯誤：.config 仍殘留已啟用的 mt7981 設定"; exit 1; }
-          echo "✅ 編譯前逆向追溯、模組化補丁與 Kconfig 防呆驗證全數通過！"
+          # 精準封殺真正有害的 MT7981 目標/晶片/射頻路徑錯配（避免誤殺 filogic 統一子目標下的無害共用符號）
+          if grep -iE '^(CONFIG_TARGET_.*mt7981.*=y|CONFIG_MTK_(FIRST|SECOND|THIRD)_IF_MT7981=y|CONFIG_WARP_CHIPSET="mt7981"|CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981=)' .config; then
+            echo "❌ 錯誤：.config 偵測到衝突的 MT7981 目標、無線介面或射頻路徑設定（見上方輸出）"
+            exit 1
+          fi
+          echo "✅ 編譯前逆向追溯、模組化補丁、25.12 Wi-Fi UI 與 Kconfig 防呆驗證全數通過！"
 
       - name: Download package & verify 7.6.7.2 tarballs
         id: package
@@ -344,7 +387,7 @@ jobs:
           from pathlib import Path
 
           owrt = Path("openwrt")
-          rootfs_candidates = sorted(owrt.glob("build_dir/target-*/root-mediatek"))
+          rootfs_candidates = sorted(owrt.glob("build_dir/target-*/root-mediatek*"))
           rootfs = rootfs_candidates[0] if rootfs_candidates else (owrt / "package/base-files/files")
           audit_lines = ["", "=== [AUTO-DETECT] 編譯後 RootFS 預設網路與無線參數偵測 ===", f"RootFS: {rootfs}"]
 
@@ -406,7 +449,7 @@ jobs:
                       break
           audit_lines.append(f"Login: {root_user} / {root_pass} (source: {pass_src})")
 
-          # 3. 2.4G / 5G Wi-Fi
+          # 3. 2.4G / 5G Wi-Fi（支援 wireless / MediaTek .dat / mtwifi.lua / 25.12 ucode）
           ssid_24, ssid_5, wifi_sec, wifi_src = "", "", "", ""
           wifi_disabled = False
 
@@ -450,19 +493,19 @@ jobs:
               if b1:
                   ssid_5 = ssid_5 or parse_dat(b1).get("SSID1", "")
 
-          mtwifi_lua = rootfs / "lib/wifi/mtwifi.lua"
-          if mtwifi_lua.is_file():
-              ltxt = read_safe(mtwifi_lua)
-              if not ssid_24:
-                  m24 = re.search(r'ssid\s*=\s*["\']([^"\']*2\.?4G[^"\']*)["\']', ltxt, re.I)
-                  if m24:
-                      ssid_24, wifi_src = m24.group(1), wifi_src or "lib/wifi/mtwifi.lua"
-              if not ssid_5:
-                  m5 = re.search(r'ssid\s*=\s*["\']([^"\']*5G[^"\']*)["\']', ltxt, re.I)
-                  if m5:
-                      ssid_5, wifi_src = m5.group(1), wifi_src or "lib/wifi/mtwifi.lua"
-              if not wifi_sec and re.search(r'encryption\s*=\s*["\']none["\']', ltxt, re.I):
-                  wifi_sec = "無密碼（none）"
+          for script_cand in [rootfs / "lib/wifi/mtwifi.lua", *sorted(rootfs.glob("usr/share/ucode/**/*mtwifi*")), *sorted(rootfs.glob("sbin/*mtwifi*"))]:
+              if script_cand.is_file() and (not ssid_24 or not ssid_5 or not wifi_sec):
+                  ltxt = read_safe(script_cand)
+                  if not ssid_24:
+                      m24 = re.search(r'ssid\s*[:=]\s*["\']([^"\']*2\.?4G[^"\']*)["\']', ltxt, re.I)
+                      if m24:
+                          ssid_24, wifi_src = m24.group(1), wifi_src or str(script_cand.relative_to(rootfs))
+                  if not ssid_5:
+                      m5 = re.search(r'ssid\s*[:=]\s*["\']([^"\']*5G[^"\']*)["\']', ltxt, re.I)
+                      if m5:
+                          ssid_5, wifi_src = m5.group(1), wifi_src or str(script_cand.relative_to(rootfs))
+                  if not wifi_sec and re.search(r'encryption\s*[:=]\s*["\']none["\']', ltxt, re.I):
+                      wifi_sec = "無密碼（none）"
 
           ssid_24 = ssid_24 or "依首次開機 mtwifi 自動產生（通常為 ImmortalWrt-2.4G / OpenWrt）"
           ssid_5 = ssid_5 or "依首次開機 mtwifi 自動產生（通常為 ImmortalWrt-5G / OpenWrt）"
@@ -539,10 +582,10 @@ jobs:
         id: tag
         if: steps.organize.outputs.status == 'success' && !cancelled()
         run: |
-          RELEASE_TAG="${RELEASE_PREFIX}k${KERNEL_VERSION}_${SOURCE_SHORT_SHA}_$(date +"%Y.%m.%d-%H%M")"
+          RELEASE_TAG="${RELEASE_PREFIX}Kernel-${KERNEL_VERSION}_${SOURCE_SHORT_SHA}_$(date +"%Y.%m.%d-%H%M")"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           {
-            echo "## 🚀 ImmortalWrt 25.12 — GL-MT6000 (Flint 2) | ${DEV_DISPLAY} (mt_wifi v7.6.7.2 SAEnguine 安全修復版)"
+            echo "## 🚀 ImmortalWrt ${IMMORTALWRT_SERIES} — GL-MT6000 (Flint 2) | ${DEV_DISPLAY} (Linux Kernel ${KERNEL_VERSION} / mt_wifi v7.6.7.2 SAEnguine 安全修復版)"
             echo ""
             echo "### 🔑 預設登入與 Wi-Fi 連線資訊（自動從編譯後 RootFS 實測偵測）"
             echo ""
@@ -564,14 +607,14 @@ jobs:
             echo "| **適用機型** | GL.iNet GL-MT6000 (Flint 2) / MediaTek \`${MTK_SUBTARGET}\` (eMMC) |"
             echo "| **原始碼來源** | \`${REPO_URL}\` (\`${REPO_BRANCH}\`) |"
             echo "| **基準 Commit** | \`${SOURCE_COMMIT_ONELINE}\` (\`${SOURCE_FULL_SHA}\`) — 模式：\`${REF_MODE}\` |"
-            echo "| **Linux 核心版本** | \`${KERNEL_VERSION}\` |"
+            echo "| **Linux 核心版本** | \`Linux Kernel ${KERNEL_VERSION}\` |"
             echo "| **無線驅動與射頻韌體** | 原生 \`mt_wifi v7.6.7.2\` (\`mt79xx_20231229-4012a0\`) + \`mt7986-fw-20240823\` |"
             echo "| **模組化補丁包** | [\`${RESOLVED_PATCH_TAG}\`](https://github.com/${PATCH_REPO}/releases/tag/${RESOLVED_PATCH_TAG})（共 **${PATCH_COUNT}** 支 \`dry quilt refresh\` 補丁，${TAG_RESOLUTION_NOTE}） |"
             echo "| **補丁包 SHA256** | \`${PATCH_TAR_SHA256}\` |"
             echo ""
             echo "### 🛡️ 本版重點資安與穩定性強化"
-            echo "- **Linux 6.12 新核心＋7.6.7.2 穩定驅動**：完整保留 \`patches-7672/\` 全部 Kernel 6.12 相容性修補（含關鍵 \`036\`），並模組化補齊 \`040\` SAEnguine 全套修補與 \`041\` RX 埠安全綁定。"
-            echo "- **與 21.02 分支安全對等**：同時涵蓋 Fortify（\`037-1..4\`）、RRM \`snprintf\` 溢位（\`038\`）與 QoS 幀驗證（\`039\`）。"
+            echo "- **Linux Kernel ${KERNEL_VERSION} 新核心＋7.6.7.2 穩定驅動**：完整保留 \`patches-7672/\` 全部 Kernel 6.12 相容性修補（含關鍵 \`036\`），並模組化補齊 \`040\` SAEnguine 全套修補與 \`041\` RX 埠安全綁定。"
+            echo "- **與 21.02 分支安全對等**：同時涵蓋 Fortify（\`037-1..4\`）、RRM \`snprintf\` 溢位（\`038\`）與 QoS 幀驗證（\`039\`），並保留 \`25.12\` 原生 \`luci-app-mtwifi-cfg\` 與 \`mtwifi-cfg-ucode\`。"
             echo "- **全流程可驗證追溯**：隨包附帶 \`audit_trace.txt\`、\`modular_patch_sha256.txt\`、\`build.log\` 與 \`md5sum.txt\`。"
             echo ""
             echo "### 📥 檔案說明與快速刷機指南"
@@ -587,7 +630,7 @@ jobs:
         if: steps.tag.outputs.status == 'success' && !cancelled()
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
-          name: "ImmortalWrt 25.12 Flint 2 (${{ env.DEV_DISPLAY }} | k${{ env.KERNEL_VERSION }} | 7.6.7.2)"
+          name: "ImmortalWrt ${{ env.IMMORTALWRT_SERIES }} — Flint 2 (${{ env.DEV_DISPLAY }} | Linux Kernel ${{ env.KERNEL_VERSION }} | mt_wifi 7.6.7.2)"
           body_path: release.txt
           files: ${{ env.FIRMWARE }}/*
         env:
