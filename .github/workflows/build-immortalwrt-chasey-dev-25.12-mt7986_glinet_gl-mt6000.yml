@@ -29,7 +29,7 @@ env:
   DEV_ID: chasey-dev
   DEV_DISPLAY: chasey-dev
   IMMORTALWRT_SERIES: "25.12"
-  REPO_URL: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
+  REPO_URL: [https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git](https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git)
   REPO_BRANCH: "25.12"
   PINNED_COMMIT: 6b6cb49719cc3ec228ee373fe767ddf48c525a70
   PINNED_KERNEL: 6.12.118
@@ -43,10 +43,10 @@ env:
   WARP_VERSION_MODE: ${{ inputs.warp_version || '20231229' }}
   PATCH_BUNDLE_TAG_INPUT: ${{ inputs.patch_bundle_tag || 'auto' }}
   TZ: Asia/Taipei
-  CONFIG_FILE: .config
-  CONFIG_FILE_2512: .config.2512
-  DIY_P1_SH: diy-part1.sh
-  DIY_P2_SH: diy-part2.sh
+  MT6000_CONFIG_OVERLAY: gl-mt6000/mt6000-25.12.config
+  MT6000_DIY_P1_SH: gl-mt6000/diy-part1.sh
+  MT6000_DIY_P2_SH: gl-mt6000/diy-part2.sh
+  MT6000_FILES_DIR: gl-mt6000/files
 
 jobs:
   build:
@@ -75,7 +75,7 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.eu.org/init_build_environment.sh)'
+          sudo bash -c 'bash <(curl -sL [https://build-scripts.immortalwrt.eu.org/init_build_environment.sh](https://build-scripts.immortalwrt.eu.org/init_build_environment.sh))'
           sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
           sudo timedatectl set-timezone "$TZ"
@@ -97,17 +97,17 @@ jobs:
       - name: Load custom feeds
         run: |
           cd openwrt
-          if [ -e "$GITHUB_WORKSPACE/$DIY_P1_SH" ]; then
-            chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
-            "$GITHUB_WORKSPACE/$DIY_P1_SH"
+          if [ -e "$GITHUB_WORKSPACE/$MT6000_DIY_P1_SH" ]; then
+            chmod +x "$GITHUB_WORKSPACE/$MT6000_DIY_P1_SH"
+            "$GITHUB_WORKSPACE/$MT6000_DIY_P1_SH"
           fi
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Load custom config
         run: |
-          if [ -e files ]; then
-            mv files openwrt/files
+          if [ -d "$GITHUB_WORKSPACE/$MT6000_FILES_DIR" ]; then
+            cp -a "$GITHUB_WORKSPACE/$MT6000_FILES_DIR" openwrt/files
           fi
 
           cd openwrt
@@ -142,22 +142,22 @@ jobs:
             RESOLVED_PATCH_TAG="$PATCH_BUNDLE_TAG_INPUT"
             TAG_RESOLUTION_NOTE="manual override"
             curl -fsSL --retry 3 --retry-delay 2 \
-              "https://github.com/${PATCH_REPO}/releases/download/${RESOLVED_PATCH_TAG}/sha256sum.txt" \
+              "[https://github.com/$](https://github.com/$){PATCH_REPO}/releases/download/${RESOLVED_PATCH_TAG}/sha256sum.txt" \
               -o "${PATCH_TMP}/sha256sum.txt" \
               || { echo "❌ 錯誤：無法從 ${PATCH_REPO}@${RESOLVED_PATCH_TAG} 下載 sha256sum.txt"; exit 1; }
           elif curl -fsSL --retry 2 --retry-delay 2 \
-              "https://github.com/${PATCH_REPO}/releases/download/${EXACT_TAG}/sha256sum.txt" \
+              "[https://github.com/$](https://github.com/$){PATCH_REPO}/releases/download/${EXACT_TAG}/sha256sum.txt" \
               -o "${PATCH_TMP}/sha256sum.txt"; then
             RESOLVED_PATCH_TAG="$EXACT_TAG"
             TAG_RESOLUTION_NOTE="exact commit & kernel match"
           elif [ "$REF_MODE" = "latest" ]; then
             echo "⚠️ 找不到 ${EXACT_TAG}，latest 模式自動搜尋最新 v7.6.7.2-${DEV_ID}-* 補丁包..."
-            LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${PATCH_REPO}/releases?per_page=30" \
+            LATEST_TAG=$(curl -fsSL "[https://api.github.com/repos/$](https://api.github.com/repos/$){PATCH_REPO}/releases?per_page=30" \
               | jq -r --arg p "v7.6.7.2-${DEV_ID}-" '[.[] | select(.tag_name | startswith($p))][0].tag_name // empty' || true)
             RESOLVED_PATCH_TAG="${LATEST_TAG:-$PINNED_TAG}"
             TAG_RESOLUTION_NOTE="latest-mode fallback to newest bundle"
             curl -fsSL --retry 3 --retry-delay 2 \
-              "https://github.com/${PATCH_REPO}/releases/download/${RESOLVED_PATCH_TAG}/sha256sum.txt" \
+              "[https://github.com/$](https://github.com/$){PATCH_REPO}/releases/download/${RESOLVED_PATCH_TAG}/sha256sum.txt" \
               -o "${PATCH_TMP}/sha256sum.txt" \
               || { echo "❌ 錯誤：fallback 亦無法下載 ${PATCH_REPO}@${RESOLVED_PATCH_TAG}/sha256sum.txt"; exit 1; }
           else
@@ -166,7 +166,7 @@ jobs:
           fi
 
           curl -fsSL --retry 3 --retry-delay 2 \
-            "https://github.com/${PATCH_REPO}/releases/download/${RESOLVED_PATCH_TAG}/${PATCH_TAR_NAME}" \
+            "[https://github.com/$](https://github.com/$){PATCH_REPO}/releases/download/${RESOLVED_PATCH_TAG}/${PATCH_TAR_NAME}" \
             -o "${PATCH_TMP}/${PATCH_TAR_NAME}"
 
           (
@@ -193,14 +193,14 @@ jobs:
           echo "PATCH_COUNT=${PATCH_COUNT}" >> "$GITHUB_ENV"
           echo "✅ 模組化補丁包套用與雙層 SHA256 校驗完成：${RESOLVED_PATCH_TAG}（共 ${PATCH_COUNT} 支補丁）"
 
-          # 1.2 對齊 warp 驅動至 20231229-5f71ec（組成純血 7.6.7.2 三件套），含差異實證比對、Linux 6.12 補丁試套與 PKG_HASH 同步更新
+          # 1.2 對齊 warp 驅動至 20231229-5f71ec（組成純血 7.6.7.2 三件套），含實證差異稽核、Linux 6.12 補丁試套與 PKG_HASH 同步
           WARP_AUDIT_FILE="$GITHUB_WORKSPACE/warp_diff_audit.txt"
           : > "$WARP_AUDIT_FILE"
           WARP_2023_SHA256=""
           if [ "$WARP_VERSION_MODE" = "20231229" ]; then
             mkdir -p dl
             WARP_TMP=$(mktemp -d)
-            HANWCKF_DL_BASE="https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/07a9d298f2bba66b1e274bf4b8b1949d920ad8d1/dl"
+            HANWCKF_DL_BASE="[https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/07a9d298f2bba66b1e274bf4b8b1949d920ad8d1/dl](https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/07a9d298f2bba66b1e274bf4b8b1949d920ad8d1/dl)"
 
             curl -fsSL --retry 3 --retry-delay 2 \
               "${HANWCKF_DL_BASE}/warp_20231229-5f71ec.tar.xz" \
@@ -235,7 +235,6 @@ jobs:
               fi
             } | tee "$WARP_AUDIT_FILE"
 
-            # 嚴格試套 chasey-dev 的 Linux 6.12 warp/patches/*.patch
             WARP_SRC_DIR=$(find "$WARP_TMP/v20231229" -mindepth 1 -maxdepth 1 -type d | head -n 1)
             [ -n "$WARP_SRC_DIR" ] || WARP_SRC_DIR="$WARP_TMP/v20231229"
             if [ -d "package/mtk/drivers/warp/patches" ]; then
@@ -249,7 +248,7 @@ jobs:
                   patch -d "$WARP_SRC_DIR" -p0 --batch --forward --no-backup-if-mismatch < "$p" >/dev/null
                   echo "  [OK -p0] $(basename "$p")" | tee -a "$WARP_AUDIT_FILE"
                 else
-                  echo "❌ 錯誤：warp 補丁 $(basename "$p") 無法套用至 warp_20231229-5f71ec（請檢視差異或改選 warp_version=20250408）" | tee -a "$WARP_AUDIT_FILE"
+                  echo "❌ 錯誤：warp 補丁 $(basename "$p") 無法套用至 warp_20231229-5f71ec（請改選 warp_version=20250408）" | tee -a "$WARP_AUDIT_FILE"
                   rm -rf "$WARP_TMP"
                   exit 1
                 fi
@@ -268,7 +267,7 @@ jobs:
             echo "ℹ️ warp 維持 chasey-dev 上游預設 20250408-5f71ec"
           fi
 
-          # 2. 自動偵測 chasey-dev 官方 MT7986 範本並疊加自訂設定（優先採用 .config.2512，否則兼容 .config 並保護 25.12 ucode Wi-Fi UI）
+          # 2. 100% 純淨直讀 chasey-dev 官方 MT7986 defconfig（完全不載入原 AX3000T 根目錄 .config）
           BASE_DEFCONFIG=""
           for cand in defconfig/mt7986-gl-mt6000.config defconfig/mt7986-ax6000.config defconfig/mt7986.config; do
             if [ -f "$cand" ]; then
@@ -279,48 +278,28 @@ jobs:
           if [ -z "$BASE_DEFCONFIG" ]; then
             BASE_DEFCONFIG=$(ls defconfig/*mt7986*.config 2>/dev/null | head -n 1 || true)
           fi
+          [ -n "$BASE_DEFCONFIG" ] || { echo "❌ 錯誤：找不到任何官方 MT7986 defconfig 範本"; exit 1; }
 
-          : > .config
-          if [ -n "$BASE_DEFCONFIG" ]; then
-            cp -f "$BASE_DEFCONFIG" .config
-          fi
+          cp -f "$BASE_DEFCONFIG" .config
 
-          ACTIVE_USER_CONFIG=""
-          if [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE_2512" ]; then
-            ACTIVE_USER_CONFIG="$CONFIG_FILE_2512"
-            cat "$GITHUB_WORKSPACE/$CONFIG_FILE_2512" >> .config
-          elif [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
-            ACTIVE_USER_CONFIG="$CONFIG_FILE (21.02 compat-filtered)"
-            cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
-            sed -i -E \
-              -e '/^(# )?CONFIG_PACKAGE_mtwifi-cfg(=| is not set)/d' \
-              -e '/^(# )?CONFIG_PACKAGE_datconf-lua(=| is not set)/d' \
-              -e '/^(# )?CONFIG_PACKAGE_iwinfo(=| is not set)/d' \
-              -e '/^(# )?CONFIG_PACKAGE_luci-app-mtwifi-cfg(=| is not set)/d' \
-              -e '/^(# )?CONFIG_PACKAGE_luci-i18n-mtwifi-cfg-zh-cn(=| is not set)/d' \
-              -e '/^(# )?CONFIG_PACKAGE_mtwifi-cfg-ucode(=| is not set)/d' \
-              -e '/^(# )?CONFIG_PACKAGE_iwinfo-ucode(=| is not set)/d' \
-              -e '/^(# )?CONFIG_PACKAGE_ucode-mod-iwinfo(=| is not set)/d' \
-              .config
-            if [ -n "$BASE_DEFCONFIG" ] && grep -q 'CONFIG_PACKAGE_mtwifi-cfg-ucode=y' "$BASE_DEFCONFIG"; then
-              {
-                echo 'CONFIG_PACKAGE_mtwifi-cfg-ucode=y'
-                echo 'CONFIG_PACKAGE_luci-app-mtwifi-cfg=y'
-                echo 'CONFIG_PACKAGE_luci-i18n-mtwifi-cfg-zh-cn=y'
-                echo 'CONFIG_PACKAGE_iwinfo-ucode=y'
-                echo 'CONFIG_PACKAGE_ucode-mod-iwinfo=y'
-              } >> .config
-            fi
+          ACTIVE_USER_CONFIG="none (pure upstream ${BASE_DEFCONFIG})"
+          if [ -f "$GITHUB_WORKSPACE/$MT6000_CONFIG_OVERLAY" ]; then
+            ACTIVE_USER_CONFIG="$MT6000_CONFIG_OVERLAY"
+            cat "$GITHUB_WORKSPACE/$MT6000_CONFIG_OVERLAY" >> .config
           fi
           sed -i '/mt7981/Id' .config
+          {
+            echo '# CONFIG_PACKAGE_trusted-firmware-a-mt7981-ram-ddr3 is not set'
+            echo '# CONFIG_PACKAGE_trusted-firmware-a-mt7981-ram-ddr4 is not set'
+          } >> .config
 
-          # 3. 執行自訂 diy-part2.sh（放在載入 defconfig 之後，避免設定被覆蓋）
-          if [ -e "$GITHUB_WORKSPACE/$DIY_P2_SH" ]; then
-            chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH"
-            "$GITHUB_WORKSPACE/$DIY_P2_SH"
+          # 3. 選用執行 GL-MT6000 專屬 diy-part2.sh（不執行原 AX3000T 根目錄腳本）
+          if [ -e "$GITHUB_WORKSPACE/$MT6000_DIY_P2_SH" ]; then
+            chmod +x "$GITHUB_WORKSPACE/$MT6000_DIY_P2_SH"
+            "$GITHUB_WORKSPACE/$MT6000_DIY_P2_SH"
           fi
 
-          # 4. 自動偵測 GL-MT6000 所屬子目標（filogic / mt7986）並鎖定單機編譯
+          # 4. 自動偵測 GL-MT6000 所屬子目標（filogic）並清除多機型設定，鎖定單機編譯
           MTK_SUBTARGET=$(grep -rl 'define Device/glinet_gl-mt6000' target/linux/mediatek/image/*.mk | head -n 1 | xargs -r basename -s .mk)
           [ -n "$MTK_SUBTARGET" ] || { echo "❌ 錯誤：無法在 target/linux/mediatek/image/*.mk 找到 glinet_gl-mt6000"; exit 1; }
           echo "MTK_SUBTARGET=${MTK_SUBTARGET}" >> "$GITHUB_ENV"
@@ -328,12 +307,14 @@ jobs:
           sed -i '/CONFIG_TARGET_mediatek/d' .config
           sed -i '/CONFIG_TARGET_DEVICE/d' .config
           sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
+          sed -i '/CONFIG_TARGET_PER_DEVICE_ROOTFS/d' .config
+          sed -i '/CONFIG_DEFAULT_TARGET_/d' .config
 
           echo "CONFIG_TARGET_mediatek=y" >> .config
           echo "CONFIG_TARGET_mediatek_${MTK_SUBTARGET}=y" >> .config
           echo "CONFIG_TARGET_mediatek_${MTK_SUBTARGET}_DEVICE_glinet_gl-mt6000=y" >> .config
 
-          # 5. 自動從 Kconfig 精準鎖定原生 7672 驅動、滿血 20240823 射頻韌體、MT7986 介面與 WARP 並關閉低記憶體壓縮
+          # 5. 從 Kconfig 精準鎖定原生 7672 驅動、滿血 20240823 射頻韌體、WARP 晶片 mt7986 並關閉低記憶體壓縮
           DRV_7672_SYM=$(grep -oE '^[[:space:]]*config[[:space:]]+[A-Za-z0-9_]*7672[A-Za-z0-9_]*' package/mtk/drivers/mt_wifi/config.in | awk '{print $2}' | head -n 1 || true)
           DRV_7673_SYM=$(grep -oE '^[[:space:]]*config[[:space:]]+[A-Za-z0-9_]*7673[A-Za-z0-9_]*' package/mtk/drivers/mt_wifi/config.in | awk '{print $2}' | head -n 1 || true)
           FW_20240823_SYM=$(grep -oE '^[[:space:]]*config[[:space:]]+[A-Za-z0-9_]*MT7986[A-Za-z0-9_]*20240823[A-Za-z0-9_]*' package/mtk/drivers/mt_wifi/config.in | awk '{print $2}' | head -n 1 || true)
@@ -348,9 +329,7 @@ jobs:
 
           echo "CONFIG_${DRV_7672_SYM}=y" >> .config
           [ -z "$DRV_7673_SYM" ] || echo "# CONFIG_${DRV_7673_SYM} is not set" >> .config
-          if [ -n "$FW_20240823_SYM" ]; then
-            echo "CONFIG_${FW_20240823_SYM}=y" >> .config
-          fi
+          [ -z "$FW_20240823_SYM" ] || echo "CONFIG_${FW_20240823_SYM}=y" >> .config
           echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"' >> .config
           echo 'CONFIG_WARP_CHIPSET="mt7986"' >> .config
           echo '# CONFIG_MTK_MEMORY_SHRINK is not set' >> .config
@@ -368,11 +347,11 @@ jobs:
             echo "Commit: ${SOURCE_COMMIT_ONELINE} (${SOURCE_FULL_SHA})"
             echo "Linux Kernel: ${KERNEL_VERSION}"
             echo "Resolved Subtarget: mediatek/${MTK_SUBTARGET}"
-            echo "Base Defconfig: ${BASE_DEFCONFIG:-none}"
-            echo "User Config Overlay: ${ACTIVE_USER_CONFIG:-none}"
+            echo "Base Defconfig: ${BASE_DEFCONFIG}"
+            echo "User Config Overlay: ${ACTIVE_USER_CONFIG}"
             echo ""
             echo "=== [2/6] 模組化補丁包追溯 ==="
-            echo "Patch Repo: https://github.com/${PATCH_REPO}"
+            echo "Patch Repo: [https://github.com/$](https://github.com/$){PATCH_REPO}"
             echo "Resolved Tag: ${RESOLVED_PATCH_TAG} (${TAG_RESOLUTION_NOTE})"
             echo "Archive: ${PATCH_TAR_NAME}"
             echo "Archive SHA256: ${PATCH_TAR_SHA256}"
@@ -390,26 +369,30 @@ jobs:
 
           echo -e "\n=== [4/6] Kconfig 射頻韌體定義與實體檔案 MD5 驗證 ===" | tee -a audit_trace.txt
           grep -C 4 '20240823' package/mtk/drivers/mt_wifi/config.in | tee -a audit_trace.txt || true
-          find package/mtk -type f -path "*20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt || true
+          find package/mtk -type f -path "*mt7986-fw-20240823*" -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt || true
 
           echo -e "\n=== [5/6] 最終 .config 生效參數驗證 ===" | tee -a audit_trace.txt
           grep -E "CONFIG_TARGET_mediatek_${MTK_SUBTARGET}_DEVICE_.*=y|CONFIG_MTK_FIRST_IF_|MT_WIFI_DRIVER_VERSION|MT_WIFI_MT7986|FIRMWARE_PATH|WARP_CHIPSET|MTK_MEMORY_SHRINK|mtwifi-cfg|7672|7673|20240823" .config | tee -a audit_trace.txt
 
-          echo -e "\n=== [5.5/6] filogic 統一子目標下 mt7981 符號透明度稽核 ===" | tee -a audit_trace.txt
-          grep -iE '^CONFIG_.*mt7981' .config | tee -a audit_trace.txt || echo "(none)" | tee -a audit_trace.txt
-
-          if [ -n "$BASE_DEFCONFIG" ]; then
-            echo -e "\n=== [DIFF] 與官方 ${BASE_DEFCONFIG} 範本之差異比對 ===" | tee -a audit_trace.txt
-            mv .config .config.custom
-            cp -f "$BASE_DEFCONFIG" .config
-            make defconfig >/dev/null 2>&1
-            mv .config .config.official
-            mv .config.custom .config
-            diff -u .config.official .config | grep -E "^[+-]CONFIG_" | tee -a audit_trace.txt || true
-            rm -f .config.official
+          echo -e "\n=== [5.5/6] mt7981 符號透明度稽核 ===" | tee -a audit_trace.txt
+          MT7981_HITS=$(grep -iE '^CONFIG_.*mt7981' .config || true)
+          if [ -n "$MT7981_HITS" ]; then
+            printf '%s\n' "$MT7981_HITS" | tee -a audit_trace.txt
+          else
+            echo "(none)" | tee -a audit_trace.txt
           fi
 
+          echo -e "\n=== [DIFF] 與官方 ${BASE_DEFCONFIG} 範本之差異比對 ===" | tee -a audit_trace.txt
+          mv .config .config.custom
+          cp -f "$BASE_DEFCONFIG" .config
+          make defconfig >/dev/null 2>&1
+          mv .config .config.official
+          mv .config.custom .config
+          diff -u .config.official .config | grep -E "^[+-]CONFIG_" | tee -a audit_trace.txt || true
+          rm -f .config.official
+
           # 8. 【防呆驗證檢查（編譯前）】若任一關鍵補丁內容、warp 對齊、Kconfig 或 25.12 Wi-Fi UI 套件未生效，立即報錯中斷
+          [ -n "$(find package/mtk -type f -path '*mt7986-fw-20240823*' -print -quit)" ] || { echo "❌ 錯誤：找不到 mt7986-fw-20240823 實體射頻韌體檔"; exit 1; }
           [ -f "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/036-fix-make-pointer-to-int-without-cast.patch" ] || { echo "❌ 錯誤：缺少 Kernel 6.12 必備的 036 patch"; exit 1; }
           grep -Fq 'UCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/040-fix-saenguine.patch" || { echo "❌ 錯誤：040 SAEnguine pmf.c 修復缺失"; exit 1; }
           grep -Fq 'pSaeIns = NULL;' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/040-fix-saenguine.patch" || { echo "❌ 錯誤：040 SAEnguine sae.c 修復缺失"; exit 1; }
@@ -432,19 +415,19 @@ jobs:
             grep -q "^CONFIG_${FW_20240823_SYM}=y$" .config || { echo "❌ 錯誤：20240823 射頻韌體未生效"; exit 1; }
           fi
           grep -q '^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"$' .config || { echo "❌ 錯誤：MT7986 射頻韌體路徑未生效"; exit 1; }
-          if [ -n "$BASE_DEFCONFIG" ] && grep -q 'CONFIG_PACKAGE_luci-app-mtwifi-cfg=y' "$BASE_DEFCONFIG"; then
+          if grep -q 'CONFIG_PACKAGE_luci-app-mtwifi-cfg=y' "$BASE_DEFCONFIG"; then
             grep -q '^CONFIG_PACKAGE_luci-app-mtwifi-cfg=y$' .config || { echo "❌ 錯誤：25.12 LuCI Wi-Fi 管理介面 (luci-app-mtwifi-cfg) 未生效"; exit 1; }
             grep -q '^CONFIG_PACKAGE_mtwifi-cfg-ucode=y$' .config || { echo "❌ 錯誤：25.12 mtwifi-cfg-ucode 未生效"; exit 1; }
           fi
           ! grep -q '^CONFIG_MTK_MEMORY_SHRINK=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK 未關閉"; exit 1; }
           ! grep -q '^CONFIG_MTK_MEMORY_SHRINK_AGGRESS=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK_AGGRESS 未關閉"; exit 1; }
-          if grep -iE '^(CONFIG_TARGET_.*mt7981.*=y|CONFIG_MTK_(FIRST|SECOND|THIRD)_IF_MT7981=y|CONFIG_WARP_CHIPSET="mt7981"|CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981=)' .config; then
-            echo "❌ 錯誤：.config 偵測到衝突的 MT7981 目標、無線介面或射頻路徑設定（見上方輸出）"
+          if grep -iE '^CONFIG_.*mt7981' .config; then
+            echo "❌ 錯誤：.config 仍殘留已啟用的 mt7981 設定（見上方輸出）"
             exit 1
           fi
-          echo "✅ 編譯前逆向追溯、模組化補丁、warp 對齊、25.12 Wi-Fi UI 與 Kconfig 防呆驗證全數通過！"
+          echo "✅ [${DEV_DISPLAY}] 編譯前逆向追溯、純淨 defconfig、模組化補丁、warp 對齊、25.12 Wi-Fi UI 與 Kconfig 防呆驗證全數通過！"
 
-      - name: Download package & verify 7.6.7.2 tarballs
+      - name: Download package & verify pure 7.6.7.2 tarballs
         id: package
         run: |
           cd openwrt
@@ -455,7 +438,7 @@ jobs:
           echo -e "\n=== [6/6] make download 後 dl/ 實體壓縮包與 MD5 驗證 ===" | tee -a audit_trace.txt
           find dl -maxdepth 2 -type f \( -name "*mt79xx*" -o -name "*warp*" -o -path "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
           [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
-          [ ! -f "dl/mt79xx_20250408-705eb4.tar.xz" ] || { echo "❌ 錯誤：偵測到 7.6.7.3 壓縮包被拉取，請檢查 Kconfig"; exit 1; }
+          [ ! -f "dl/mt79xx_20250408-705eb4.tar.xz" ] || { echo "❌ 錯誤：偵測到 7.6.7.3 mt_wifi 壓縮包被拉取，請檢查 Kconfig"; exit 1; }
           [ -f "dl/mt79xx_conninfra_20231229-f2fa25.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/mt79xx_conninfra_20231229-f2fa25.tar.xz"; exit 1; }
           if [ "$WARP_VERSION_MODE" = "20231229" ]; then
             [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
@@ -463,7 +446,7 @@ jobs:
           else
             [ -f "dl/warp_20250408-5f71ec.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/warp_20250408-5f71ec.tar.xz"; exit 1; }
           fi
-          echo "✅ dl/ 純血 7.6.7.2 壓縮包落地驗證通過！"
+          echo "✅ [${DEV_DISPLAY}] dl/ 純血 7.6.7.2 三件套落地驗證通過！"
 
       - name: Compile the firmware
         id: compile
@@ -716,8 +699,9 @@ jobs:
             echo "| **補丁包 SHA256** | \`${PATCH_TAR_SHA256}\` |"
             echo ""
             echo "### 🛡️ 本版重點資安與穩定性強化"
+            echo "- **100% 純淨上游設定基底**：直接採用 \`chasey-dev\` 官方 \`defconfig/mt7986-ax6000.config\` 鎖定單機 \`glinet_gl-mt6000\`，保留原生 \`25.12\` \`luci-app-mtwifi-cfg\` 與 \`mtwifi-cfg-ucode\`，零舊版套件污染。"
             echo "- **Linux Kernel ${KERNEL_VERSION} 新核心＋純血 7.6.7.2 驅動三件套**：完整保留 \`patches-7672/\` 全部 Kernel 6.12 相容性修補（含關鍵 \`036\`），並模組化補齊 \`040\` SAEnguine 全套修補與 \`041\` RX 埠安全綁定。"
-            echo "- **與 21.02 分支安全對等**：同時涵蓋 Fortify（\`037-1..4\`）、RRM \`snprintf\` 溢位（\`038\`）與 QoS 幀驗證（\`039\`），並保留 \`25.12\` 原生 \`luci-app-mtwifi-cfg\` 與 \`mtwifi-cfg-ucode\`。"
+            echo "- **與 21.02 分支安全對等**：同時涵蓋 Fortify（\`037-1..4\`）、RRM \`snprintf\` 溢位（\`038\`）與 QoS 幀驗證（\`039\`）。"
             echo "- **全流程可驗證追溯**：隨包附帶 \`audit_trace.txt\`（含 \`warp\` 差異實證報告）、\`modular_patch_sha256.txt\`、\`build.log\` 與 \`md5sum.txt\`。"
             echo ""
             echo "### 📥 檔案說明與快速刷機指南"
