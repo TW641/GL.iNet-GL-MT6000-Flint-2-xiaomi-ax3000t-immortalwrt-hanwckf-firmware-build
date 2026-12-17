@@ -531,7 +531,7 @@ jobs:
         id: tag
         if: steps.organize.outputs.status == 'success' && !cancelled()
         run: |
-          RELEASE_TAG="${RELEASE_PREFIX}k${KERNEL_VERSION}_${SOURCE_SHORT_SHA}_$(date +"%Y.%m.%d-%H%M")"
+          RELEASE_TAG="${RELEASE_PREFIX}Kernel-${KERNEL_VERSION}_${SOURCE_SHORT_SHA}_$(date +"%Y.%m.%d-%H%M")"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           {
             echo "## 🚀 ImmortalWrt — GL-MT6000 (Flint 2) | ${DEV_DISPLAY} (mt_wifi v7.6.7.2 SAEnguine 安全修復版)"
@@ -579,7 +579,7 @@ jobs:
         if: steps.tag.outputs.status == 'success' && !cancelled()
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
-          name: "ImmortalWrt Flint 2 (${{ env.DEV_DISPLAY }} | k${{ env.KERNEL_VERSION }} | 7.6.7.2)"
+          name: "ImmortalWrt 21.02 — Flint 2 (${{ env.DEV_DISPLAY }} | Linux Kernel ${{ env.KERNEL_VERSION }} | mt_wifi 7.6.7.2)"
           body_path: release.txt
           files: ${{ env.FIRMWARE }}/*
         env:
