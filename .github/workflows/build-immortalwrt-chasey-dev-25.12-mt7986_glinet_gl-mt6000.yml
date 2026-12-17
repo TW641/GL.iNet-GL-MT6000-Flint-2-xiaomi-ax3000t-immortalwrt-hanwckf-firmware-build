@@ -1,4 +1,4 @@
-name: Build ImmortalWrt - Flint 2 (chasey-dev 25.12 / 7.6.7.2 Modular)
+name: Build ImmortalWrt - Flint 2 (chasey-dev 25.12 | 7.6.7.2 Modular)
 
 on:
   workflow_dispatch:
@@ -11,6 +11,14 @@ on:
         options:
           - pinned
           - latest
+      warp_version:
+        description: "MTK warp driver tarball version (20231229 = pure 7.6.7.2 trio, 20250408 = chasey-dev upstream default)"
+        required: true
+        default: "20231229"
+        type: choice
+        options:
+          - "20231229"
+          - "20250408"
       patch_bundle_tag:
         description: "Modular patch bundle Release tag (auto = match commit/kernel automatically)"
         required: false
@@ -32,6 +40,7 @@ env:
   PATCH_TAR_NAME: mt_wifi-7.6.7.2-chasey-dev-patches-7672.tar.gz
   RELEASE_PREFIX: ImmortalWrt_Flint2_chasey-dev_
   REF_MODE: ${{ inputs.ref_mode || 'pinned' }}
+  WARP_VERSION_MODE: ${{ inputs.warp_version || '20231229' }}
   PATCH_BUNDLE_TAG_INPUT: ${{ inputs.patch_bundle_tag || 'auto' }}
   TZ: Asia/Taipei
   CONFIG_FILE: .config
@@ -184,7 +193,82 @@ jobs:
           echo "PATCH_COUNT=${PATCH_COUNT}" >> "$GITHUB_ENV"
           echo "✅ 模組化補丁包套用與雙層 SHA256 校驗完成：${RESOLVED_PATCH_TAG}（共 ${PATCH_COUNT} 支補丁）"
 
-          # 2. 自動偵測 chasey-dev 官方 MT7986 範本並疊加自訂設定（優先採用 .config.2512，否則兼容 .config 並防範 21.02 Lua Wi-Fi 套件衝突）
+          # 1.2 對齊 warp 驅動至 20231229-5f71ec（組成純血 7.6.7.2 三件套），含差異實證比對、Linux 6.12 補丁試套與 PKG_HASH 同步更新
+          WARP_AUDIT_FILE="$GITHUB_WORKSPACE/warp_diff_audit.txt"
+          : > "$WARP_AUDIT_FILE"
+          WARP_2023_SHA256=""
+          if [ "$WARP_VERSION_MODE" = "20231229" ]; then
+            mkdir -p dl
+            WARP_TMP=$(mktemp -d)
+            HANWCKF_DL_BASE="https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/07a9d298f2bba66b1e274bf4b8b1949d920ad8d1/dl"
+
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "${HANWCKF_DL_BASE}/warp_20231229-5f71ec.tar.xz" \
+              -o "dl/warp_20231229-5f71ec.tar.xz" \
+              || { echo "❌ 錯誤：無法下載 warp_20231229-5f71ec.tar.xz"; rm -rf "$WARP_TMP"; exit 1; }
+
+            tar -tJf "dl/warp_20231229-5f71ec.tar.xz" >/dev/null \
+              || { echo "❌ 錯誤：warp_20231229-5f71ec.tar.xz 壓縮包損毀"; rm -rf "$WARP_TMP"; exit 1; }
+
+            WARP_2023_SHA256=$(sha256sum "dl/warp_20231229-5f71ec.tar.xz" | awk '{print $1}')
+
+            mkdir -p "$WARP_TMP/v20231229" "$WARP_TMP/v20250408"
+            tar -C "$WARP_TMP/v20231229" -xJf "dl/warp_20231229-5f71ec.tar.xz"
+
+            {
+              echo ""
+              echo "=== [WARP 實證稽核] warp_20231229-5f71ec vs warp_20250408-5f71ec 內容比對 ==="
+              echo "warp_20231229-5f71ec.tar.xz SHA256: ${WARP_2023_SHA256}"
+              if curl -fsSL --retry 3 --retry-delay 2 \
+                "${HANWCKF_DL_BASE}/warp_20250408-5f71ec.tar.xz" \
+                -o "$WARP_TMP/warp_20250408-5f71ec.tar.xz"; then
+                tar -C "$WARP_TMP/v20250408" -xJf "$WARP_TMP/warp_20250408-5f71ec.tar.xz"
+                DIFF_OUT=$(diff -rq "$WARP_TMP/v20231229" "$WARP_TMP/v20250408" || true)
+                if [ -z "$DIFF_OUT" ]; then
+                  echo "比對結果：兩版解壓內容 100% 一致（僅打包時間戳差異）"
+                else
+                  echo "比對結果：偵測到以下檔案差異："
+                  echo "$DIFF_OUT"
+                fi
+              else
+                echo "⚠️ 無法下載對照檔 warp_20250408-5f71ec.tar.xz，略過對照比對"
+              fi
+            } | tee "$WARP_AUDIT_FILE"
+
+            # 嚴格試套 chasey-dev 的 Linux 6.12 warp/patches/*.patch
+            WARP_SRC_DIR=$(find "$WARP_TMP/v20231229" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            [ -n "$WARP_SRC_DIR" ] || WARP_SRC_DIR="$WARP_TMP/v20231229"
+            if [ -d "package/mtk/drivers/warp/patches" ]; then
+              echo "=== [WARP 補丁試套驗證] ===" | tee -a "$WARP_AUDIT_FILE"
+              for p in package/mtk/drivers/warp/patches/*.patch; do
+                [ -f "$p" ] || continue
+                if patch -d "$WARP_SRC_DIR" -p1 --dry-run --batch --forward < "$p" >/dev/null 2>&1; then
+                  patch -d "$WARP_SRC_DIR" -p1 --batch --forward --no-backup-if-mismatch < "$p" >/dev/null
+                  echo "  [OK -p1] $(basename "$p")" | tee -a "$WARP_AUDIT_FILE"
+                elif patch -d "$WARP_SRC_DIR" -p0 --dry-run --batch --forward < "$p" >/dev/null 2>&1; then
+                  patch -d "$WARP_SRC_DIR" -p0 --batch --forward --no-backup-if-mismatch < "$p" >/dev/null
+                  echo "  [OK -p0] $(basename "$p")" | tee -a "$WARP_AUDIT_FILE"
+                else
+                  echo "❌ 錯誤：warp 補丁 $(basename "$p") 無法套用至 warp_20231229-5f71ec（請檢視差異或改選 warp_version=20250408）" | tee -a "$WARP_AUDIT_FILE"
+                  rm -rf "$WARP_TMP"
+                  exit 1
+                fi
+              done
+            fi
+            rm -rf "$WARP_TMP"
+
+            sed -i 's/^PKG_VERSION:=.*/PKG_VERSION:=20231229/' package/mtk/drivers/warp/Makefile
+            sed -i 's/^PKG_SOURCE:=.*/PKG_SOURCE:=warp_20231229-5f71ec.tar.xz/' package/mtk/drivers/warp/Makefile
+            sed -i "s/^PKG_HASH:=.*/PKG_HASH:=${WARP_2023_SHA256}/" package/mtk/drivers/warp/Makefile
+
+            echo "RESOLVED_WARP_LABEL=warp 20231229 (5f71ec)" >> "$GITHUB_ENV"
+            echo "✅ warp 已對齊至 20231229-5f71ec（PKG_HASH 同步更新且 Linux 6.12 補丁試套全數通過）"
+          else
+            echo "RESOLVED_WARP_LABEL=warp 20250408 (5f71ec, upstream)" >> "$GITHUB_ENV"
+            echo "ℹ️ warp 維持 chasey-dev 上游預設 20250408-5f71ec"
+          fi
+
+          # 2. 自動偵測 chasey-dev 官方 MT7986 範本並疊加自訂設定（優先採用 .config.2512，否則兼容 .config 並保護 25.12 ucode Wi-Fi UI）
           BASE_DEFCONFIG=""
           for cand in defconfig/mt7986-gl-mt6000.config defconfig/mt7986-ax6000.config defconfig/mt7986.config; do
             if [ -f "$cand" ]; then
@@ -208,7 +292,6 @@ jobs:
           elif [ -e "$GITHUB_WORKSPACE/$CONFIG_FILE" ]; then
             ACTIVE_USER_CONFIG="$CONFIG_FILE (21.02 compat-filtered)"
             cat "$GITHUB_WORKSPACE/$CONFIG_FILE" >> .config
-            # 移除 21.02 舊版 Lua mtwifi-cfg / iwinfo，避免與 25.12 原生 mtwifi-cfg-ucode + luci-app-mtwifi-cfg 衝突導致無 Wi-Fi 管理頁
             sed -i -E \
               -e '/^(# )?CONFIG_PACKAGE_mtwifi-cfg(=| is not set)/d' \
               -e '/^(# )?CONFIG_PACKAGE_datconf-lua(=| is not set)/d' \
@@ -281,6 +364,7 @@ jobs:
             echo "=== [1/6] 原始碼基準 Commit 與 Linux 核心追溯 ==="
             echo "Source Repo: ${REPO_URL} (${REPO_BRANCH})"
             echo "Ref Mode: ${REF_MODE}"
+            echo "Warp Mode: ${WARP_VERSION_MODE}"
             echo "Commit: ${SOURCE_COMMIT_ONELINE} (${SOURCE_FULL_SHA})"
             echo "Linux Kernel: ${KERNEL_VERSION}"
             echo "Resolved Subtarget: mediatek/${MTK_SUBTARGET}"
@@ -295,9 +379,14 @@ jobs:
             echo "Extracted Patch Count: ${PATCH_COUNT}"
             echo ""
             echo "=== [3/6] Makefile 與補丁狀態追溯 ==="
-            grep -nE "7672|7673|20231229|20250408|4012a0|705eb4" package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile || true
+            grep -nE "7672|7673|20231229|20250408|4012a0|705eb4|PKG_HASH" package/mtk/drivers/mt_wifi/Makefile package/mtk/drivers/warp/Makefile || true
+            git diff package/mtk/drivers/warp/Makefile
             git status --short "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/"
           } | tee audit_trace.txt
+
+          if [ -s "$WARP_AUDIT_FILE" ]; then
+            cat "$WARP_AUDIT_FILE" >> audit_trace.txt
+          fi
 
           echo -e "\n=== [4/6] Kconfig 射頻韌體定義與實體檔案 MD5 驗證 ===" | tee -a audit_trace.txt
           grep -C 4 '20240823' package/mtk/drivers/mt_wifi/config.in | tee -a audit_trace.txt || true
@@ -320,12 +409,18 @@ jobs:
             rm -f .config.official
           fi
 
-          # 8. 【防呆驗證檢查（編譯前）】若任一關鍵補丁內容、Kconfig 或 25.12 Wi-Fi UI 套件未生效，立即報錯中斷
+          # 8. 【防呆驗證檢查（編譯前）】若任一關鍵補丁內容、warp 對齊、Kconfig 或 25.12 Wi-Fi UI 套件未生效，立即報錯中斷
           [ -f "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/036-fix-make-pointer-to-int-without-cast.patch" ] || { echo "❌ 錯誤：缺少 Kernel 6.12 必備的 036 patch"; exit 1; }
           grep -Fq 'UCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/040-fix-saenguine.patch" || { echo "❌ 錯誤：040 SAEnguine pmf.c 修復缺失"; exit 1; }
           grep -Fq 'pSaeIns = NULL;' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/040-fix-saenguine.patch" || { echo "❌ 錯誤：040 SAEnguine sae.c 修復缺失"; exit 1; }
           grep -Fq 'tr_entry = &tr_ctl->tr_entry[pEntry->wcid];' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/041-fix-cmm_data-header-translated-port-security.patch" || { echo "❌ 錯誤：041 埠安全向下移植驗證失敗"; exit 1; }
           ! grep -Fq 'MacTableLookup(pAd, pRxBlk->Addr2)' "package/mtk/drivers/mt_wifi/${PATCH_DIR_NAME}/041-fix-cmm_data-header-translated-port-security.patch" || { echo "❌ 錯誤：041 仍含 7.6.7.3 舊上下文"; exit 1; }
+          if [ "$WARP_VERSION_MODE" = "20231229" ]; then
+            grep -q '^PKG_VERSION:=20231229$' package/mtk/drivers/warp/Makefile || { echo "❌ 錯誤：warp Makefile PKG_VERSION 未切換為 20231229"; exit 1; }
+            grep -q '^PKG_SOURCE:=warp_20231229-5f71ec.tar.xz$' package/mtk/drivers/warp/Makefile || { echo "❌ 錯誤：warp Makefile PKG_SOURCE 未切換為 20231229"; exit 1; }
+            grep -q "^PKG_HASH:=${WARP_2023_SHA256}$" package/mtk/drivers/warp/Makefile || { echo "❌ 錯誤：warp Makefile PKG_HASH 同步失敗"; exit 1; }
+            ! grep -q '20250408-5f71ec' package/mtk/drivers/warp/Makefile || { echo "❌ 錯誤：warp Makefile 仍殘留 20250408"; exit 1; }
+          fi
           grep -q "^CONFIG_TARGET_mediatek_${MTK_SUBTARGET}_DEVICE_glinet_gl-mt6000=y$" .config || { echo "❌ 錯誤：GL-MT6000 目標未生效"; exit 1; }
           grep -q '^CONFIG_MTK_FIRST_IF_MT7986=y$' .config || { echo "❌ 錯誤：MTK_FIRST_IF_MT7986 未生效"; exit 1; }
           grep -q '^CONFIG_WARP_CHIPSET="mt7986"$' .config || { echo "❌ 錯誤：WARP_CHIPSET 未鎖定為 mt7986"; exit 1; }
@@ -343,12 +438,11 @@ jobs:
           fi
           ! grep -q '^CONFIG_MTK_MEMORY_SHRINK=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK 未關閉"; exit 1; }
           ! grep -q '^CONFIG_MTK_MEMORY_SHRINK_AGGRESS=y$' .config || { echo "❌ 錯誤：MTK_MEMORY_SHRINK_AGGRESS 未關閉"; exit 1; }
-          # 精準封殺真正有害的 MT7981 目標/晶片/射頻路徑錯配（避免誤殺 filogic 統一子目標下的無害共用符號）
           if grep -iE '^(CONFIG_TARGET_.*mt7981.*=y|CONFIG_MTK_(FIRST|SECOND|THIRD)_IF_MT7981=y|CONFIG_WARP_CHIPSET="mt7981"|CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981=)' .config; then
             echo "❌ 錯誤：.config 偵測到衝突的 MT7981 目標、無線介面或射頻路徑設定（見上方輸出）"
             exit 1
           fi
-          echo "✅ 編譯前逆向追溯、模組化補丁、25.12 Wi-Fi UI 與 Kconfig 防呆驗證全數通過！"
+          echo "✅ 編譯前逆向追溯、模組化補丁、warp 對齊、25.12 Wi-Fi UI 與 Kconfig 防呆驗證全數通過！"
 
       - name: Download package & verify 7.6.7.2 tarballs
         id: package
@@ -358,12 +452,18 @@ jobs:
           find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
           find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
 
-          # chasey-dev 的 dl/ 於 make download 後才落地，在此強制驗證確實拉取 7.6.7.2 而非 7.6.7.3
           echo -e "\n=== [6/6] make download 後 dl/ 實體壓縮包與 MD5 驗證 ===" | tee -a audit_trace.txt
           find dl -maxdepth 2 -type f \( -name "*mt79xx*" -o -name "*warp*" -o -path "*20240823*" \) -exec ls -lh {} + -exec md5sum {} + | tee -a audit_trace.txt
           [ -f "dl/mt79xx_20231229-4012a0.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/mt79xx_20231229-4012a0.tar.xz"; exit 1; }
           [ ! -f "dl/mt79xx_20250408-705eb4.tar.xz" ] || { echo "❌ 錯誤：偵測到 7.6.7.3 壓縮包被拉取，請檢查 Kconfig"; exit 1; }
-          echo "✅ dl/ 7.6.7.2 壓縮包落地驗證通過！"
+          [ -f "dl/mt79xx_conninfra_20231229-f2fa25.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/mt79xx_conninfra_20231229-f2fa25.tar.xz"; exit 1; }
+          if [ "$WARP_VERSION_MODE" = "20231229" ]; then
+            [ -f "dl/warp_20231229-5f71ec.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/warp_20231229-5f71ec.tar.xz"; exit 1; }
+            [ ! -f "dl/warp_20250408-5f71ec.tar.xz" ] || { echo "❌ 錯誤：偵測到 warp_20250408 壓縮包被拉取，請檢查 warp/Makefile"; exit 1; }
+          else
+            [ -f "dl/warp_20250408-5f71ec.tar.xz" ] || { echo "❌ 錯誤：make download 後找不到 dl/warp_20250408-5f71ec.tar.xz"; exit 1; }
+          fi
+          echo "✅ dl/ 純血 7.6.7.2 壓縮包落地驗證通過！"
 
       - name: Compile the firmware
         id: compile
@@ -387,7 +487,10 @@ jobs:
           from pathlib import Path
 
           owrt = Path("openwrt")
-          rootfs_candidates = sorted(owrt.glob("build_dir/target-*/root-mediatek*"))
+          rootfs_candidates = [
+              p for p in sorted(owrt.glob("build_dir/target-*/root-mediatek*"))
+              if p.is_dir() and not p.name.endswith(".tmp")
+          ]
           rootfs = rootfs_candidates[0] if rootfs_candidates else (owrt / "package/base-files/files")
           audit_lines = ["", "=== [AUTO-DETECT] 編譯後 RootFS 預設網路與無線參數偵測 ===", f"RootFS: {rootfs}"]
 
@@ -449,7 +552,7 @@ jobs:
                       break
           audit_lines.append(f"Login: {root_user} / {root_pass} (source: {pass_src})")
 
-          # 3. 2.4G / 5G Wi-Fi（支援 wireless / MediaTek .dat / mtwifi.lua / 25.12 ucode）
+          # 3. 2.4G / 5G Wi-Fi（相容 wireless / MediaTek .dat / mtwifi.lua / 25.12 ucode）
           ssid_24, ssid_5, wifi_sec, wifi_src = "", "", "", ""
           wifi_disabled = False
 
@@ -608,14 +711,14 @@ jobs:
             echo "| **原始碼來源** | \`${REPO_URL}\` (\`${REPO_BRANCH}\`) |"
             echo "| **基準 Commit** | \`${SOURCE_COMMIT_ONELINE}\` (\`${SOURCE_FULL_SHA}\`) — 模式：\`${REF_MODE}\` |"
             echo "| **Linux 核心版本** | \`Linux Kernel ${KERNEL_VERSION}\` |"
-            echo "| **無線驅動與射頻韌體** | 原生 \`mt_wifi v7.6.7.2\` (\`mt79xx_20231229-4012a0\`) + \`mt7986-fw-20240823\` |"
+            echo "| **無線驅動與射頻韌體** | 原生 \`mt_wifi v7.6.7.2\` (\`mt79xx_20231229-4012a0\`) + \`conninfra 20231229\` + \`${RESOLVED_WARP_LABEL}\` + 滿血 \`mt7986-fw-20240823\` |"
             echo "| **模組化補丁包** | [\`${RESOLVED_PATCH_TAG}\`](https://github.com/${PATCH_REPO}/releases/tag/${RESOLVED_PATCH_TAG})（共 **${PATCH_COUNT}** 支 \`dry quilt refresh\` 補丁，${TAG_RESOLUTION_NOTE}） |"
             echo "| **補丁包 SHA256** | \`${PATCH_TAR_SHA256}\` |"
             echo ""
             echo "### 🛡️ 本版重點資安與穩定性強化"
-            echo "- **Linux Kernel ${KERNEL_VERSION} 新核心＋7.6.7.2 穩定驅動**：完整保留 \`patches-7672/\` 全部 Kernel 6.12 相容性修補（含關鍵 \`036\`），並模組化補齊 \`040\` SAEnguine 全套修補與 \`041\` RX 埠安全綁定。"
+            echo "- **Linux Kernel ${KERNEL_VERSION} 新核心＋純血 7.6.7.2 驅動三件套**：完整保留 \`patches-7672/\` 全部 Kernel 6.12 相容性修補（含關鍵 \`036\`），並模組化補齊 \`040\` SAEnguine 全套修補與 \`041\` RX 埠安全綁定。"
             echo "- **與 21.02 分支安全對等**：同時涵蓋 Fortify（\`037-1..4\`）、RRM \`snprintf\` 溢位（\`038\`）與 QoS 幀驗證（\`039\`），並保留 \`25.12\` 原生 \`luci-app-mtwifi-cfg\` 與 \`mtwifi-cfg-ucode\`。"
-            echo "- **全流程可驗證追溯**：隨包附帶 \`audit_trace.txt\`、\`modular_patch_sha256.txt\`、\`build.log\` 與 \`md5sum.txt\`。"
+            echo "- **全流程可驗證追溯**：隨包附帶 \`audit_trace.txt\`（含 \`warp\` 差異實證報告）、\`modular_patch_sha256.txt\`、\`build.log\` 與 \`md5sum.txt\`。"
             echo ""
             echo "### 📥 檔案說明與快速刷機指南"
             echo "1. **跨大版本升級（21.02 → 25.12）**：務必**取消勾選「保留設定」**再刷入 \`*-squashfs-sysupgrade.bin\`，避免舊版 UCI 設定衝突。"
@@ -642,7 +745,7 @@ jobs:
           token: ${{ github.token }}
           repository: ${{ github.repository }}
           retain_days: 7
-          keep_minimum_runs: 3
+          keep_minimum_runs: 12
 
       - name: Remove old Releases (current developer prefix only)
         if: steps.release.outputs.status == 'success' && !cancelled()
