@@ -1,0 +1,18 @@
+lang: "zh-TW"
+title: "TW641 — GL.iNet GL-MT6000 (Flint 2) ImmortalWrt 自動化雲端編譯專案（純血 mt_wifi v7.6.7.2 + SAEnguine 資安修復）"
+title_suffix: "TW641 的開源專案"
+description: "100% 隔離之 GL.iNet GL-MT6000 (Flint 2) ImmortalWrt 雲端自動化編譯專案，支援 hanwckf / Yuzhii0718 (Linux 5.4) 與 chasey-dev (Linux 6.12)，整合純血 mt_wifi v7.6.7.2 與 SAEnguine 模組化資安補丁。"
+meta_description: "TW641 GL.iNet GL-MT6000 (Flint 2) ImmortalWrt 自動化雲端編譯架構：支援 hanwckf、Yuzhii0718 (Linux 5.4) 與 chasey-dev (Linux 6.12)，鎖定純血 mt_wifi v7.6.7.2 與 mt7986-fw-20240823，連動 SAEnguine 資安補丁（2026-12-17 交付 GL.iNet 研發、12-18 發布 v4.11.5）。"
+keywords: "GL.iNet, GL-MT6000, Flint 2, MT7986, MT798x, MediaTek, ImmortalWrt, OpenWrt, mt_wifi, v7.6.7.2, SAEnguine, Wi-Fi 漏洞修補, v4.11.5, hanwckf, Yuzhii0718, chasey-dev, TW641, 雲端編譯, Xiaomi AX3000T"
+software_name: "TW641 GL.iNet GL-MT6000 (Flint 2) ImmortalWrt Cloud-Build Pipeline"
+operating_system: "ImmortalWrt / OpenWrt (Linux 5.4 & 6.12, ARM64 MT7986)"
+github_btn_title: "前往 GitHub 檢視 GL-MT6000 自動化編譯架構與驗證紀錄"
+url: "https://tw641.github.io"
+baseurl: "/GL.iNet-GL-MT6000-Flint-2-xiaomi-ax3000t-immortalwrt-hanwckf-firmware-build"
+github_url: "https://github.com/TW641/GL.iNet-GL-MT6000-Flint-2-xiaomi-ax3000t-immortalwrt-hanwckf-firmware-build"
+
+markdown: kramdown
+kramdown:
+  input: GFM
+  hard_wrap: false
+  auto_ids: true
