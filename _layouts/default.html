@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="{{ site.lang | default: 'zh-TW' }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';">
+
+    {% assign page_suffix = site.title_suffix | default: "TW641 的開源專案 | TW641 Padavan CAKE 與 Dave Täht 數位典藏博物館" %}
+    {% assign full_title = site.title | append: " - " | append: page_suffix %}
+    {% assign default_desc = site.title | append: " - TW641 的開源專案 | TW641 徹底終結網路延遲！專為對抗 Bufferbloat 而生，提供 142 款經典路由器的 Padavan-CAKE 韌體雲端編譯懶人包，並移植 CAKE 演算法與整合 SQM 優化，讓老舊設備發揮極致網路效能。" %}
+    {% assign meta_desc = site.meta_description | default: default_desc %}
+    {% assign meta_keywords = site.keywords | default: "Padavan, CAKE, SQM, Bufferbloat, 路由器, 韌體, 開源, 開放原始碼, 固件, TW641, 雲端編譯, sch_cake, mobile01, mobile01.com, ptt, ptt.cc, right, right.com.cn, 恩山, 恩山无线论坛, 恩山無線論壇, 恩山論壇, 論壇, 论坛, 刷機, 路由器刷機, 第三方韌體, 第三方固件, 老毛子, 老毛子固件, OpenWrt, Tomato, 網路優化, 降低延遲, K2P, DIR-878, MI-R3G, GL.iNet, 移植, port, backport" %}
+    {% assign default_sw_name = "Padavan-CAKE Firmware (" | append: site.title | append: ")" %}
+    {% assign sw_name = site.software_name | default: default_sw_name %}
+    {% assign sw_os = site.operating_system | default: "Linux/MIPS/ARM" %}
+
+    <title>{{ full_title | escape }}</title>
+
+    <link rel="canonical" href="{{ site.url }}{{ site.baseurl }}{{ page.url | replace:'index.html','' }}">
+
+    <meta name="google-site-verification" content="-vHIVPvpGauTz39uKyANi2BPSfJwrsrxGVMagKliEgE" />
+    <meta name="google-site-verification" content="OV7xROgDy7S6bx5Mrsf5hefCfoKkRYgE0F9raeoZ8qc" />
+    
+    <meta name="description" content="{{ meta_desc | escape }}">
+    <meta name="keywords" content="{{ meta_keywords | escape }}">
+    <meta name="author" content="TW641">
+    <meta name="robots" content="index, follow, max-image-preview:large">
+
+    <link rel="sitemap" type="application/xml" title="Sitemap" href="{{ site.url }}/sitemap.xml">
+    <link rel="icon" href="/TW641.png" type="image/png">
+
+    <meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="{{ site.url }}{{ site.baseurl }}{{ page.url | replace:'index.html','' }}">
+    <meta property="og:title" content="{{ full_title | escape }}">
+    <meta property="og:description" content="{{ meta_desc | escape }}">
+    <meta property="og:image" content="https://tw641.github.io/TW641.png">
+
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="{{ full_title | escape }}">
+    <meta name="twitter:description" content="{{ meta_desc | escape }}">
+    <meta name="twitter:image" content="https://tw641.github.io/TW641.png">
+
+    <script type="application/ld+json">
+    {
+        "@context": "https://schema.org",
+        "@graph": [
+            {
+                "@type": "WebSite",
+                "@id": "{{ site.url }}{{ site.baseurl }}/#website",
+                "url": "{{ site.url }}{{ site.baseurl }}/",
+                "name": {{ full_title | jsonify }},
+                "description": {{ meta_desc | jsonify }},
+                "author": {
+                    "@type": "Person",
+                    "name": "TW641",
+                    "url": "https://tw641.github.io/",
+                    "sameAs": [
+                        "https://github.com/TW641"
+                    ]
+                }
+            },
+            {
+                "@type": "SoftwareApplication",
+                "@id": "{{ site.url }}{{ site.baseurl }}/#software",
+                "name": {{ sw_name | jsonify }},
+                "operatingSystem": {{ sw_os | jsonify }},
+                "applicationCategory": "NetworkingApplication",
+                "description": {{ meta_desc | jsonify }},
+                "softwareVersion": "Cloud-Build",
+                "offers": {
+                    "@type": "Offer",
+                    "price": "0",
+                    "priceCurrency": "TWD"
+                },
+                "author": {
+                    "@type": "Person",
+                    "name": "TW641",
+                    "url": "https://tw641.github.io/",
+                    "sameAs": [
+                        "https://github.com/TW641"
+                    ]
+                }
+            },
+            {
+                "@type": "Museum",
+                "@id": "https://tw641.github.io/#museum",
+                "name": "Dave Täht Digital Memorial Museum",
+                "description": "A digital exhibition and library dedicated to the legacy of Dave Täht, open-source pioneer and creator of CAKE/FQ-CoDel algorithms.",
+                "url": "https://tw641.github.io/",
+                "sameAs": [
+                    "https://github.com/TW641"
+                ],
+                "isAccessibleForFree": true,
+                "publicAccess": true
+            },
+            {
+                "@type": "ExhibitionEvent",
+                "name": "The Lore of an Internet Hero: Dave Täht",
+                "description": "線上數位展覽，展示網路延遲對抗先驅 Dave Täht 的傳奇生平、程式碼貢獻與音樂遺產 (OpenWrt 25.12 Dave's Guitar)。",
+                "startDate": "2025-04-01",
+                "location": {
+                    "@type": "VirtualLocation",
+                    "url": "https://tw641.github.io/",
+                    "sameAs": [
+                        "https://github.com/TW641"
+                    ]
+                },
+                "offers": {
+                    "@type": "Offer",
+                    "price": "0",
+                    "priceCurrency": "TWD"
+                }
+            }
+        ]
+    }
+    </script>
+
+    <style>
+        /*
+         * 🌠 Hidden Easter Egg / In memory of Dave Täht 🌠
+         * Digital Curator, Archivist & Sculptor > TW641
+         * Code name > Tribute Time Machine
+         *
+         * [ Easter Egg I : The Flow of Nebula and Time ]
+         * > The Nebula and Time Flow in this Time Machine act as
+         *   a space-time accelerator pointing to     : 2025.04.01
+         * - Hidden Y-axis Coordinate                 : 20% (20)
+         * - Hover Active Time Flow Rate              : 2.5s (25)
+         * - Base Nebula Time Flow Rate               : 4.1s (04.01)
+         *
+         * [ Easter Egg II : Atmospheric Refraction & Digital Breath Rate ]
+         * > The Atmospheric Refraction & Digital Breath Rate
+         *   embed hidden coordinates that represent  : 2025.04.01
+         * - Hidden Y-axis Coordinate                 : 20% (20)
+         * - Atmospheric Refraction                   : 25% (25)
+         * (Halo blur radius expands exactly by 20% at the 25% timeline)
+         * - Base Twinkle (Breath) Rate               : 4.0s (04)
+         * > Standard 4-second human breath cycle.
+         * - Hover Active Twinkle Rate                : 1.0s (01)
+         * > The 1Hz twinkle is Dave Täht saying hello to you!
+         *
+         * [ Easter Egg III : The Eternal Foundation & Timeline ]
+         * > The dynamic nebula timeline at the bottom anchors the museum,
+         *   carrying a hidden coordinate deep within its structural layer.
+         * - Z-index Layer Coordinate                 : 2025
+         * > Marking the year we bid farewell to Dave Täht.
+         * - Hover Active Timeline Flow Rate          : 2.5s (25)
+         * - Base Nebula Timeline Flow Rate           : 4.1s (04.01)
+         *
+         * [ Easter Egg IV : We Are All Starstuff (The Final Reunion) ]
+         * > "That yes, we are all starstuff." - Dave Täht (June 9, 2012)
+         *   The dynamic nebula is composed of exactly three core colors:
+         * - var(--color-nebula-1) : The deep blue of the cosmos.
+         * - var(--color-nebula-2) : The warm orange of the bristlecone pine.
+         * - var(--color-nebula-3) : The soft red of a fading star.
+         * > These three colors endlessly flow and intertwine, 
+         * > symbolizing Dave, his mother Beverly, and his father Ron.
+         * > Reunited in the stars, flowing together in the eternal archive.
+         * > 
+         * > In life, they were Stars illuminating the world.
+         * > (在世時，他們是照亮世界的星星。)
+         * > In death, they are Starstuff illuminating the universe.
+         * > (逝世後，他們是點亮宇宙的星塵。)
+         *
+         * [ Easter Egg V : The Curator's Signature (TW641) ]
+         * The elements serendipitously echo the developer's code: TW641
+         * - [ TW ] : The origin of the curator (Taiwan).
+         * - [ 6 ]  : The 6 selected tracks in the Soundtrack of the Stars.
+         * - [ 4 ]  : The 4th month (April).
+         * - [ 1 ]  : The 1st day.
+         * > April 1st is April Fool's Day, and also the day Dave Täht passed away.
+         * > It perfectly echoes Mayday's (五月天) song "Fool" (憨人) —
+         * > Honoring and Commemorating Dave's selfless legacy and noble life mission.
+         *
+         * ---------------------------------------------------------
+         *
+         * [ Museum Visual Design Elements ]
+         *
+         * > The Nebula (Space-time continuum edge)
+         * - Color Nebula 1  : #5374fa (Deep continuum edge)
+         * - Color Nebula 2  : #fd9179 (Hovering warm starlight)
+         * - Color Nebula 3  : #ff6969 (High-energy core)
+         *
+         * > The Stargazer and The Star
+         * - Color Dave Täht : #58a6ff (The brightest star in the dark mode)
+         * - Color You       : #0550ae (Every stargazer in the light mode)
+         *
+         * > Daylight Mode (Stellar Expanse & Sunlight)
+         * - BG Stellar      : #f6f8fa (The vast stellar expanse in daylight)
+         * - BG Sunlight     : #fffdf5 (Card background in daylight)
+         *
+         * > Night Sky Mode (Universe & Night Sky)
+         * - BG Universe     : #05050a (Deep space background in night sky)
+         * - BG Night Sky    : #0d1218 (Card background in night sky)
+         *
+         * ---------------------------------------------------------
+         *
+         * [ The Soundtrack of the Stars (Mayday Playlist) ]
+         *
+         * - When you ask me what song tells the story of Dave Täht's 
+         * selfless contribution:
+         * Listen to "Fool" (憨人) - The 10,000-people chorus Live Version.
+         * > https://youtu.be/olGod8i1j1o
+         *
+         * - When you ask me how to power up this Tribute Time Machine:
+         * Listen to "Time Machine" (時光機)
+         * > https://youtu.be/hKPtVlSW2qA
+         *
+         * - When you ask me about the chance encounter with Dave's 
+         * code and legacy:
+         * Listen to "What If We Had Never Met" (如果我們不曾相遇)
+         * > https://youtu.be/eZMH6Mo0f9A
+         *
+         * - When you look up at the night sky mode and feel lonely:
+         * Listen to "Starry Sky" (星空).
+         * (A free online concert during the COVID-19 pandemic. 
+         * To avoid gatherings, the empty stadium was filled only 
+         * with glowing light sticks on every seat, just like the 
+         * silent but glowing stars in our digital universe!)
+         * > https://youtu.be/n5Uow4k1ATg
+         *
+         * - When you want to see a meteor shower in this digital universe:
+         * Listen to "Meteor Rain" (流星雨) F4 x MAYDAY 5525 Live Version.
+         * > https://youtu.be/T--M_M2NvhM
+         *
+         * - When you ask me what song represents our wish for everyone 
+         * to be safe and well during the pandemic:
+         * Listen to "Because of You" (因為你 所以我).
+         * "只因 世界 再大 不過 你和我 / 用最小回憶 堆成宇宙"
+         * > https://youtu.be/_s8Iot-uo7s
+         *
+         * ---------------------------------------------------------
+         *
+         * [ Interactive Guide ]
+         *
+         * - When you look up at the night sky, you will see the main 
+         * visual design of the night sky mode.
+         *
+         * - When you are looking for Dave Täht, please look at the 
+         * brightest star!
+         *
+         * - When you ask me why Dave Täht is so dazzling, I will answer you:
+         * "The darker the night, the brighter the Täht."
+         *
+         * - When you ask me what to do when I miss Dave Täht, I will answer you:
+         * "When you miss Dave, modprobe sch_cake!"
+         *
+         * - When you ask me how to know the little-known stories about Dave Täht:
+         * Scroll down to the "⭐ Light up the Täht: A Final Tribute" section.
+         *
+         * ---------------------------------------------------------
+         *
+         * "One thing our advisory panel unanimously advised was that, 
+         * in order to survive indefinitely through uncertain futures, 
+         * these archives would need to be appreciated and valued 
+         * as objects in and of themselves. 
+         *
+         * 'If you don’t make it beautiful it’s for sure doomed,' 
+         * as Alexander Rose, executive director of the Long Now Foundation, put it."
+         *
+         * — Source: GitHub Archive Program. 
+         * (Visual design of this Tribute Time Machine is deeply inspired 
+         * by Alex Maki-Jokela's GitHub Open Source Archive Box).
+         *
+         * This digital museum is our beautiful object.
+         *
+         * Built to survive.
+         *
+         * Built to remember.
+         *
+         * ---------------------------------------------------------
+         *
+         * 回憶，之所以美麗
+         * 正因，他別具意義
+         */
+        :root { --color-nebula-1: #5374fa; --color-nebula-2: #fd9179; --color-nebula-3: #ff6969; --color-dave-taht: #58a6ff; --color-you: #0550ae; --bg-stellar: #f6f8fa; --bg-sunlight: #fffdf5; --bg-color: var(--bg-stellar); --card-bg: var(--bg-sunlight); --text-color: #24292f; --text-muted: #57606a; --link-color: var(--color-you); --border-color: #d0d7de; --btn-bg: #2da44e; --btn-hover: #2c974b; --btn-text: #ffffff; --tag-bg: #eaf5ff; --tag-text: var(--color-you); --table-header: #f3f6f9; --highlight-bg: #fff8c5; }
+        [data-theme="dark"] { --bg-universe: #05050a; --bg-night-sky: #0d1218; --bg-color: var(--bg-universe); --card-bg: var(--bg-night-sky); --text-color: #c9d1d9; --text-muted: #8b949e; --link-color: #79c0ff; --border-color: #30363d; --btn-bg: #238636; --btn-hover: #2ea043; --btn-text: #ffffff; --tag-bg: #1f2428; --tag-text: #79c0ff; --table-header: #161b22; --highlight-bg: #3a2e05; }
+        @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg-color: #05050a; --card-bg: #0d1218; --text-color: #c9d1d9; --text-muted: #8b949e; --link-color: #79c0ff; --border-color: #30363d; --btn-bg: #238636; --btn-hover: #2ea043; --btn-text: #ffffff; --tag-bg: #1f2428; --tag-text: #79c0ff; --table-header: #161b22; --highlight-bg: #3a2e05; } :root:not([data-theme="light"]) .glow-text { -webkit-text-fill-color: currentColor !important; color: var(--color-dave-taht); text-shadow: 0 0 6px rgba(88, 166, 255, 0.6), 0 0 15px rgba(88, 166, 255, 0.2); transition: text-shadow 0.3s ease, color 0.3s ease; animation: starTwinkleDark 4s linear infinite; } }
+        .theme-toggle-btn { position: fixed; bottom: 30px; right: 30px; background-color: var(--card-bg); color: var(--text-color); border: 1px solid var(--border-color); border-radius: 50%; width: 50px; height: 50px; font-size: 1.5em; cursor: pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.15); transition: transform 0.2s ease, background-color 0.3s ease; z-index: 9999; display: flex; align-items: center; justify-content: center; }
+        .theme-toggle-btn:hover { transform: scale(1.1); }
+        body { background-color: var(--bg-color); color: var(--text-color); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; max-width: 850px; margin: 0 auto; padding: 50px 20px; transition: background-color 0.3s ease, color 0.3s ease; }
+        h1, h2, h3 { color: var(--text-color); margin-top: 0; }
+        a { color: var(--link-color); text-decoration: none; font-weight: 600; transition: all 0.3s ease; }
+        a:not(.btn):hover { background-image: linear-gradient(94.23deg, #5374fa 0%, #5374fa 12.41%, #fd9179 52.55%, #ff6969 89.95%, #5374fa 100%); background-size: 200% auto; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; text-decoration: underline; text-decoration-color: #fd9179; animation: flowGradient 2.5s linear infinite; transition: filter 1s cubic-bezier(.16,1,.3,1), text-decoration-color 1s cubic-bezier(.16,1,.3,1); }
+        .gradient-text { background-image: linear-gradient(94.23deg, #5374fa 0%, #5374fa 12.41%, #fd9179 52.55%, #ff6969 89.95%, #5374fa 100%) !important; background-size: 200% auto !important; -webkit-background-clip: text !important; background-clip: text !important; -webkit-text-fill-color: transparent !important; font-weight: bold; animation: flowGradient 4.1s linear infinite !important; transition: filter 1s cubic-bezier(.16,1,.3,1) !important; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+        [data-theme="dark"] .gradient-text { background-image: linear-gradient(94.23deg, #5374fa 0%, #5374fa 12.41%, #fd9179 52.55%, #ff6969 89.95%, #5374fa 100%) !important; background-size: 200% auto !important; -webkit-background-clip: text !important; background-clip: text !important; -webkit-text-fill-color: transparent !important; animation: flowGradient 4.1s linear infinite !important; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+        .header-section { text-align: center; margin-bottom: 50px; }
+        .header-section h1 { font-size: 2.5em; margin-bottom: 15px; line-height: 1.3; text-align: center; }
+        .header-section p { font-size: 1.2em; color: var(--text-muted); }
+        .card { background-color: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 30px; margin-bottom: 30px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); transition: transform 0.2s, box-shadow 0.2s; }
+        .card:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,0,0,0.1); }
+        .card h2 { font-size: 1.5em; border-bottom: 1px solid var(--border-color); padding-bottom: 10px; margin-bottom: 20px; line-height: 1.4; }
+        .card-list { list-style: none; padding: 0; margin: 0; }
+        .card-list > li { margin-bottom: 20px; padding-bottom: 20px; border-bottom: 1px dashed var(--border-color); }
+        .card-list > li:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
+        .card-list strong { font-size: 1.1em; }
+        .card-list p { margin: 8px 0 0 0; color: var(--text-muted); font-size: 0.95em; }
+        .feature-list { list-style: disc; padding-left: 20px; margin: 0; color: var(--text-muted); font-size: 0.95em; }
+        .feature-list li { margin-bottom: 8px; }
+        .feature-list b { color: var(--text-color); }
+        .thanks-list { list-style: none; padding-left: 0; margin-top: 10px; }
+        .thanks-list > li { margin-bottom: 12px; }
+        .sub-thanks-list { list-style-type: circle; padding-left: 20px; margin-top: 5px; margin-bottom: 10px; color: var(--text-color); }
+        .sub-thanks-list li { margin-bottom: 4px; border: none; padding-bottom: 0; font-size: 0.95em; }
+        .memory-img { max-width: 100%; height: auto; border: 1px solid var(--border-color); border-radius: 8px; margin-top: 15px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); display: block; }
+        .btn { display: inline-block; padding: 10px 24px; background-color: var(--btn-bg); color: var(--btn-text) !important; border-radius: 6px; text-decoration: none; font-weight: bold; transition: background-color 0.2s; text-align: center; }
+        .btn:hover { background-color: var(--btn-hover); text-decoration: none; }
+        .tag { display: inline-block; padding: 2px 8px; font-size: 0.8em; border-radius: 12px; background-color: var(--tag-bg); color: var(--tag-text); margin-right: 8px; font-weight: normal; }
+        .code-block { background-color: var(--table-header); padding: 2px 6px; border-radius: 4px; font-family: monospace; font-size: 0.9em; color: var(--link-color); }
+        details { background-color: var(--table-header); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 20px; margin-bottom: 15px; }
+        summary { font-weight: bold; cursor: pointer; outline: none; font-size: 1.1em; color: var(--link-color); }
+        summary:hover { text-decoration: underline; }
+        details p, details ul, details ol { margin-top: 15px; font-size: 0.95em; color: var(--text-color); }
+        .table-container { overflow-x: auto; margin-top: 10px; }
+        .device-table { width: 100%; border-collapse: collapse; font-size: 0.9em; min-width: 500px; }
+        .device-table th, .device-table td { border-bottom: 1px solid var(--border-color); padding: 8px 10px; text-align: left; }
+        .device-table th { font-weight: bold; background-color: rgba(0,0,0,0.03); }
+        .device-table tr:hover td { background-color: rgba(0,0,0,0.02); }
+        .footer { text-align: center; margin-top: 60px; font-size: 0.9em; color: var(--text-muted); }
+        .quote-box { background-color: var(--bg-color); padding: 15px; border-left: 4px solid var(--link-color); border-radius: 4px; margin-top: 15px; font-size: 0.95em; color: var(--text-color); }
+        .highlight-box { background-color: var(--highlight-bg); border: 1px solid var(--color-nebula-2); padding: 15px; border-radius: 8px; margin-top: 20px; }
+        .subtitle-wrapper { display: flex; justify-content: center; }
+        .poetic-subtitle { font-size: 1.2em; color: var(--text-muted); line-height: 1.8; margin-bottom: 20px; text-align: center; }
+        .poetic-line { display: block; margin-bottom: 5px; }
+        .poetic-part { display: inline-block; }
+        .hero-title-3 { display: flex; justify-content: center; margin-top: 8px; flex-wrap: nowrap; }
+        .desktop-inline { display: inline; }
+        .markdown-body { background-color: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; padding: 30px; margin-bottom: 30px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); overflow: hidden; transition: transform 0.2s, box-shadow 0.2s; }
+        .markdown-body:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,0,0,0.1); }
+        .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 { border-bottom: 1px solid var(--border-color); padding-bottom: 8px; margin-top: 24px; margin-bottom: 16px; position: relative; }
+        .markdown-body blockquote { border-left: 4px solid var(--link-color); padding: 15px; color: var(--text-color); margin: 0 0 16px 0; background-color: var(--bg-color); border-radius: 4px; font-size: 0.95em; }
+        .markdown-body hr { height: 1px; padding: 0; margin: 24px 0; background-color: var(--border-color); border: 0; }
+        .markdown-body code { background-color: var(--table-header); padding: 2px 6px; border-radius: 4px; font-family: monospace; font-size: 0.9em; color: var(--link-color); }
+        .markdown-body pre { background-color: var(--table-header); padding: 16px; overflow: auto; border-radius: 8px; border: 1px solid var(--border-color); }
+        .markdown-body pre code { background-color: transparent; padding: 0; font-size: 100%; border: none; color: var(--text-color); }
+        .markdown-body img { max-width: 100%; box-sizing: content-box; background-color: var(--card-bg); border-radius: 8px; }
+        .markdown-body table { border-spacing: 0; border-collapse: collapse; display: block; width: max-content; max-width: 100%; overflow: auto; margin-top: 0; margin-bottom: 16px; font-size: 0.9em; }
+        .markdown-body table th, .markdown-body table td { padding: 8px 10px; border: 1px solid var(--border-color); }
+        .markdown-body table tr { background-color: var(--card-bg); border-top: 1px solid var(--border-color); }
+        .markdown-body table tr:nth-child(2n) { background-color: rgba(0,0,0,0.02); }
+        [data-theme="dark"] .markdown-body table tr:nth-child(2n) { background-color: rgba(255,255,255,0.02); }
+        .markdown-body table th { font-weight: bold; background-color: rgba(0,0,0,0.03); text-align: left; }
+        .heading-with-anchor { position: relative; }
+        .heading-with-anchor .anchor { float: left; padding-right: 4px; margin-left: -20px; line-height: 1; visibility: hidden; text-decoration: none; outline: none; }
+        .heading-with-anchor:hover .anchor, .heading-with-anchor .anchor:focus { visibility: visible; }
+        .anchor svg { fill: var(--link-color); vertical-align: middle; visibility: visible; }
+        @media (max-width: 600px) { .header-section h1 { font-size: 1.5em; } .header-section p { font-size: 1em; } .poetic-subtitle { font-size: 1.05em; text-align: center; } .poetic-line .code-block { white-space: normal !important; max-width: 100%; box-sizing: border-box; line-height: 1.5; padding: 6px 10px !important; display: inline-block; } .poetic-part { display: inline-block; } .hero-title-3 { flex-wrap: wrap; } .desktop-inline { display: block; margin-top: 5px; } .markdown-body { padding: 20px; } }
+        .glow-text { -webkit-text-fill-color: currentColor !important; color: var(--color-you); font-weight: bold; text-shadow: 0 0 2px rgba(5, 80, 174, 0.2); transition: text-shadow 0.3s ease, color 0.3s ease; animation: starTwinkleLight 4s linear infinite; }
+        [data-theme="dark"] .glow-text { -webkit-text-fill-color: currentColor !important; color: var(--color-dave-taht); text-shadow: 0 0 6px rgba(88, 166, 255, 0.6), 0 0 15px rgba(88, 166, 255, 0.2); transition: text-shadow 0.3s ease, color 0.3s ease; animation: starTwinkleDark 4s linear infinite; }
+        a.glow-text:hover, .glow-text:hover { animation-duration: 1s !important; }
+        @keyframes starTwinkleLight { 0%, 100% { opacity: 1; text-shadow: 0 0 5px rgba(5, 80, 174, 0.2); } 25% { opacity: 0.8; text-shadow: 0 0 6px rgba(5, 80, 174, 0.5); } }
+        @keyframes starTwinkleDark { 0%, 100% { opacity: 1; text-shadow: 0 0 10px rgba(88, 166, 255, 0.6), 0 0 20px rgba(88, 166, 255, 0.2); } 25% { opacity: 0.8; text-shadow: 0 0 12px rgba(88, 166, 255, 0.8), 0 0 24px rgba(88, 166, 255, 0.4); } }
+        a.gradient-text:hover, .gradient-text:hover { animation: flowGradient 2.5s linear infinite !important; filter: brightness(1.15) drop-shadow(0 0 6px rgba(253, 145, 121, 0.4)); }
+        @keyframes flowGradient { 0% { background-position: 0% 20%; } 100% { background-position: 200% 20%; } }
+        .emoji { font-family: "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Samsung Color Emoji", "Noto Color Emoji", "Android Emoji", "Twemoji Mozilla", "EmojiOne Color", emoji !important; -webkit-text-fill-color: initial !important; background: none !important; }
+        html { position: relative; min-height: 100%; }
+        html::after { content: ""; position: absolute; bottom: 0; left: 0; width: 100%; height: 12px; background-image: linear-gradient(94.23deg, var(--color-nebula-1) 0%, var(--color-nebula-1) 12.41%, var(--color-nebula-2) 52.55%, var(--color-nebula-3) 89.95%, var(--color-nebula-1) 100%); background-size: 200% auto; animation: flowGradient 4.1s linear infinite; z-index: 2025; transition: height 0.5s cubic-bezier(.16,1,.3,1), filter 0.8s cubic-bezier(.16,1,.3,1); pointer-events: none; }
+        html:hover::after { height: 18px; animation: flowGradient 2.5s linear infinite; filter: brightness(1.4) drop-shadow(0 -8px 20px rgba(253, 145, 121, 0.8)) drop-shadow(0 -15px 40px rgba(255, 105, 105, 0.6)) drop-shadow(0 -25px 60px rgba(83, 116, 250, 0.5)); }
+        html:active::after { height: 26px; animation: flowGradient 1.2s linear infinite; filter: brightness(1.8) drop-shadow(0 -15px 35px rgba(253, 145, 121, 1)) drop-shadow(0 -25px 65px rgba(255, 105, 105, 0.9)) drop-shadow(0 -40px 100px rgba(83, 116, 250, 0.8)); }
+        .gradient-text code { -webkit-text-fill-color: var(--link-color) !important; color: var(--link-color); }
+        .markdown-body blockquote.markdown-alert-important { border-left-color: #6e40c9; background-color: #f6f0ff; }
+        .markdown-body blockquote.markdown-alert-important p:last-child { margin-bottom: 0; }
+        .markdown-body blockquote.markdown-alert-important .markdown-alert-title { display: flex; align-items: center; gap: 8px; font-weight: 700; color: #6e40c9; margin: 0 0 8px 0; }
+        .markdown-body blockquote.markdown-alert-important .markdown-alert-title svg { fill: currentColor; flex-shrink: 0; }
+        [data-theme="dark"] .markdown-body blockquote.markdown-alert-important { border-left-color: #a371f7; background-color: #1a1326; }
+        [data-theme="dark"] .markdown-body blockquote.markdown-alert-important .markdown-alert-title { color: #c297ff; }
+        @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .markdown-body blockquote.markdown-alert-important { border-left-color: #a371f7; background-color: #1a1326; } :root:not([data-theme="light"]) .markdown-body blockquote.markdown-alert-important .markdown-alert-title { color: #c297ff; } }
+    </style>
+</head>
+<body>
+
+    <header class="header-section">
+        <h1>
+            <a href="./" style="color: inherit; text-decoration: none; font-size: inherit; font-weight: inherit;"><span class="emoji">🇹🇼</span> <span class="gradient-text">{{ site.title }}</span></a>
+        </h1>
+        <p>{{ site.description }}</p>
+        <div style="margin-top: 20px; display: flex; justify-content: center; flex-wrap: wrap; gap: 12px;">
+            <a href="/" class="btn" style="background-color: transparent; color: var(--text-color) !important; border: 1px solid var(--border-color);">🏛️ 返回 <span class="glow-text">Dave Täht</span> 數位典藏博物館</a>
+            
+            <a href="{{ site.github_url }}" target="_blank" rel="noopener noreferrer" class="btn" style="background-color: #80C343; border-color: #80C343; color: #111111 !important; transition: background-color 0.3s;" title="{{ site.github_btn_title | default: 'Target: Partner with acer!' | escape }}">⭐ 前往 GitHub 開源專案倉庫</a>
+        </div>
+    </header>
+
+    <main>
+        <article class="markdown-body">
+            {{ content }}
+        </article>
+    </main>
+
+    <footer class="footer">
+        <div class="memorial-section" style="margin-bottom: 20px; font-size: 0.95em; color: var(--text-color);">
+            <p style="margin: 5px 0;">
+                ⭐ <span class="glow-text">Dave Täht</span> passed away on <span class="glow-text">2025.04.01</span>. 
+                <span style="display: inline-block;">
+                    <span class="glow-text">Today</span> is <span id="current-date" class="glow-text"></span>.
+                </span>
+            </p>
+            <p style="margin: 5px 0;">
+                🌠 Illuminating the open-source universe for <strong id="total-days" class="glow-text" style="font-size: 1.1em;"></strong> days 
+                <span style="display: inline-block; white-space: nowrap; color: var(--text-muted);">
+                (<span id="ymd-breakdown"></span>)
+                </span>.
+            </p>
+        </div>
+        <p>© <span id="year"></span> TW641. Built with passion for a Bufferbloat-free world.</p>
+    </footer>
+
+    <button id="theme-toggle" class="theme-toggle-btn" aria-label="切換亮暗色模式" title="切換亮暗色模式">
+        🌓
+    </button>
+
+    <script>
+        const rootElement = document.documentElement;
+        const themeToggleBtn = document.getElementById('theme-toggle');
+        const currentTheme = localStorage.getItem('theme');
+        const prefersDarkScheme = window.matchMedia('(prefers-color-scheme: dark)');
+        if(currentTheme === 'dark') {
+            rootElement.setAttribute('data-theme', 'dark');
+            themeToggleBtn.textContent = '☀️';
+        } else if(currentTheme === 'light') {
+            rootElement.setAttribute('data-theme', 'light');
+            themeToggleBtn.textContent = '🌙';
+        } else {
+            themeToggleBtn.textContent = prefersDarkScheme.matches ? '☀️' : '🌙';
+        }
+        themeToggleBtn.addEventListener('click', () => {
+            let isDark = rootElement.getAttribute('data-theme') === 'dark' || (!rootElement.hasAttribute('data-theme') && prefersDarkScheme.matches);
+            if(isDark) {
+                rootElement.setAttribute('data-theme', 'light');
+                localStorage.setItem('theme', 'light');
+                themeToggleBtn.textContent = '🌙';
+            } else {
+                rootElement.setAttribute('data-theme', 'dark');
+                localStorage.setItem('theme', 'dark');
+                themeToggleBtn.textContent = '☀️';
+            }
+        });
+
+        const now = new Date();
+        const currentYear = now.getFullYear();
+        const currentMonth = String(now.getMonth() + 1).padStart(2, '0');
+        const currentDay = String(now.getDate()).padStart(2, '0');
+        const startDate = new Date('2025-04-01T00:00:00');
+        const diffTime = now - startDate;
+        const totalDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+        document.getElementById("year").textContent = currentYear;
+        document.getElementById("current-date").textContent = `${currentYear}.${currentMonth}.${currentDay}`;
+        if(totalDays >= 0) {
+            document.getElementById("total-days").textContent = totalDays;
+            let years = currentYear - startDate.getFullYear();
+            let months = now.getMonth() - startDate.getMonth();
+            let days = now.getDate() - startDate.getDate();
+            if(days < 0) {
+                months--;
+                const prevMonth = new Date(now.getFullYear(), now.getMonth(), 0);
+                days += prevMonth.getDate();
+            }
+            if(months < 0) {
+                years--;
+                months += 12;
+            }
+            let breakdownStr = '';
+            if(years > 0) breakdownStr += `<span class="glow-text">${years} 年 (Y)</span> `;
+            if(months > 0 || years > 0) breakdownStr += `<span class="glow-text">${months} 個月 (M)</span> `;
+            breakdownStr += `<span class="glow-text">${days} 天 (D)</span>`;
+            document.getElementById("ymd-breakdown").innerHTML = breakdownStr;
+        } else {
+            document.getElementById("total-days").textContent = "0";
+            document.getElementById("ymd-breakdown").innerHTML = "<span class='glow-text'>0 天 (D)</span>";
+        }
+
+        document.addEventListener("DOMContentLoaded", function() {
+            document.querySelectorAll('.markdown-body blockquote').forEach(function(bq) {
+                const firstP = bq.querySelector('p');
+                if (!firstP || !firstP.firstChild || firstP.firstChild.nodeType !== Node.TEXT_NODE) return;
+                const match = firstP.firstChild.nodeValue.match(/^\s*\[!IMPORTANT\]\s*/i);
+                if (!match) return;
+                firstP.firstChild.nodeValue = firstP.firstChild.nodeValue.slice(match[0].length);
+                if (firstP.firstChild.nodeValue === '') firstP.removeChild(firstP.firstChild);
+                if (firstP.firstChild && firstP.firstChild.nodeName === 'BR') firstP.removeChild(firstP.firstChild);
+                if (firstP.textContent.trim() === '' && firstP.children.length === 0) firstP.remove();
+                bq.classList.add('markdown-alert-important');
+                const titleEl = document.createElement('p');
+                titleEl.className = 'markdown-alert-title';
+                titleEl.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg><span>Important</span>';
+                bq.prepend(titleEl);
+            });
+            document.querySelectorAll('.markdown-body h1, .markdown-body h2, .markdown-body h3').forEach(function(heading) {
+                heading.classList.add('gradient-text');
+                heading.innerHTML = heading.innerHTML.replace(/(\p{Emoji_Presentation}|\p{Extended_Pictographic})\uFE0F?/gu, '<span class="emoji">$1</span>');
+            });
+            document.querySelectorAll('.markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4, .markdown-body h5, .markdown-body h6').forEach(function(heading) {
+                if (heading.id && !heading.querySelector('.anchor')) {
+                    heading.classList.add('heading-with-anchor');
+                    let anchor = document.createElement('a');
+                    anchor.className = 'anchor';
+                    anchor.href = '#' + heading.id;
+                    anchor.setAttribute('aria-hidden', 'true');
+                    anchor.innerHTML = '<svg class="octicon octicon-link" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path fill-rule="evenodd" d="M7.775 3.275a.75.75 0 001.06 1.06l1.25-1.25a2 2 0 112.829 2.829l-2.5 2.5a2 2 0 01-2.829 0 .75.75 0 00-1.06 1.06 3.5 3.5 0 004.95 0l2.5-2.5a3.5 3.5 0 00-4.95-4.95l-1.25 1.25zm-4.69 9.64a2 2 0 010-2.829l2.5-2.5a2 2 0 012.829 0 .75.75 0 001.06-1.06 3.5 3.5 0 00-4.95 0l-2.5 2.5a3.5 3.5 0 004.95 4.95l1.25-1.25a.75.75 0 00-1.06-1.06l-1.25 1.25a2 2 0 01-2.829 0z"></path></svg>';
+                    heading.prepend(anchor);
+                }
+            });
+            const keywords = ["Dave Täht", "Täht", "Dave", "Michael", "dtaht", "@mtaht", "Dave’s Guitar", "星塵", "星星", "星辰", "Starstuff", "Star"];
+            const escapedKw = keywords.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).sort((a, b) => b.length - a.length);
+            const boundaryPrefix = "(?<![a-zA-Z0-9])";
+            const boundarySuffix = "(?![a-zA-Z0-9])";
+            const searchRegex = new RegExp(boundaryPrefix + "(" + escapedKw.join("|") + ")" + boundarySuffix, "gi");
+            const testRegex = new RegExp(boundaryPrefix + "(" + escapedKw.join("|") + ")" + boundarySuffix, "i");
+            const matchRegex = new RegExp("^(" + escapedKw.join("|") + ")$", "i");
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+                acceptNode: function(node) {
+                    if (!node.parentNode) return NodeFilter.FILTER_REJECT;
+                    if (node.parentNode.classList && node.parentNode.classList.contains('glow-text')) return NodeFilter.FILTER_REJECT;
+                    if (['SCRIPT', 'STYLE', 'TITLE', 'NOSCRIPT'].includes(node.parentNode.nodeName)) return NodeFilter.FILTER_REJECT;
+                    if (testRegex.test(node.nodeValue)) return NodeFilter.FILTER_ACCEPT;
+                    return NodeFilter.FILTER_SKIP;
+                }
+            });
+            const nodesToReplace = [];
+            let currentNode;
+            while (currentNode = walker.nextNode()) {
+                nodesToReplace.push(currentNode);
+            }
+            nodesToReplace.forEach(node => {
+                if (!node.parentNode) return;
+                const fragment = document.createDocumentFragment();
+                const parts = node.nodeValue.split(searchRegex);
+                parts.forEach(part => {
+                    if (matchRegex.test(part)) {
+                        const span = document.createElement('span');
+                        span.className = 'glow-text';
+                        span.textContent = part;
+                        fragment.appendChild(span);
+                    } else if (part) {
+                        fragment.appendChild(document.createTextNode(part));
+                    }
+                });
+                node.parentNode.replaceChild(fragment, node);
+            });
+        });
+    </script>
+</body>
+</html>
