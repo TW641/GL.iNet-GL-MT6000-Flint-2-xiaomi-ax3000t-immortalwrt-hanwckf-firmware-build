@@ -1,9 +1,9 @@
-# [TW641 — GL.iNet GL-MT6000 (Flint 2) ImmortalWrt 自動化雲端編譯專案（純血 `mt_wifi v7.6.7.2` + SAEnguine 資安修復）](https://tw641.github.io/)
+# [TW641 — GL.iNet GL-MT6000 (Flint 2) ImmortalWrt 自動化雲端編譯專案（純血 `mt_wifi v7.6.7.2` + SAEnguine 資安修復）](https://TW641.github.io/GL.iNet-GL-MT6000-Flint-2-xiaomi-ax3000t-immortalwrt-hanwckf-firmware-build/)
 
 > [!IMPORTANT]
 > **商務與技術合作洽談（僅限研發與商務合作）：** 如果您有樣機寄送、樣機實測、外部研發、開發協作、開箱測試、深入評測、業務合作、商業合作或夥伴關係等相關需求，可透過我於 GitHub 公開之 Email 聯絡我（組織：[https://github.com/TW641](https://github.com/TW641)｜個人：[https://github.com/TWShiyuLiou1997](https://github.com/TWShiyuLiou1997)）。
 >
-> **Business & Technical Collaboration Inquiries (R&D & Commercial Only):** If you have needs related to hardware sample shipping, hands-on sample testing, external R&D, development collaboration, unboxing tests, in-depth technical reviews, business or commercial cooperation, or strategic partnerships, please reach out via the public email listed on my GitHub profiles (Organization: [https://github.com/TW641](https://github.com/TW641) | Personal: [https://github.com/TWShiyuLiou1997](https://github.com/TWShiyuLiou1997)).
+> **Business & Technical Collaboration Inquiries (R&D & Commercial Only):** If you have needs related to hardware sample shipping, hands-on sample testing, external R&D, development collaboration, unboxing tests, in-depth technical reviews, business or commercial cooperation, or strategic partnerships, please reach out via the public email listed on my GitHub profiles (Organization: [https://github.com/TW641](https://github.com/TW641)｜Personal: [https://github.com/TWShiyuLiou1997](https://github.com/TWShiyuLiou1997)).
 
 **[繁體中文說明](#專案特色與架構設計)** | **[原廠實戰修補實績 (GL.iNet v4.11.5)](#原廠實戰修補實績與時間軸)** | **[English Guide](#english-overview-glinet-gl-mt6000-flint-2)** | **[模組化 SAEnguine 補丁倉庫](https://github.com/TW641/MediaTek-MTK-SAEnguine-Wi-Fi-vulnerabilities-mt_wifi-backport-patches)** | **[原作者 Xiaomi AX3000T 說明（原樣保留於頁尾）](#original-upstream-repository-readme-xiaomi-ax3000t)**
 
