@@ -1135,6 +1135,352 @@ jobs:
           PYEOF
           python3 work/postpatch_audit.py
 
+      - name: Generate 06 Zero-Blindspot Patch Anchors
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'PYEOF_06' > work/gen_06_anchors.py
+          #!/usr/bin/env python3
+          import difflib, glob, hashlib, os, re
+
+          OUT_DIR = "work/out"
+          os.makedirs(OUT_DIR, exist_ok=True)
+          MAX_FILE_BYTES = 28 * 1024
+          MAX_BATCH_BYTES = 95 * 1024
+          MAX_BATCH_FILES = 4
+          CHUNK_TARGET_BYTES = 25000
+
+          TREES = {
+              "h72": "work/patched/hanwckf_7672/mt_wifi",
+              "y72": "work/patched/yuzhii0718_7672/mt_wifi",
+              "c72": "work/patched/chasey_7672/mt_wifi",
+              "h73": "work/patched/hanwckf_7673/mt_wifi",
+              "y73": "work/patched/yuzhii0718_7673/mt_wifi",
+              "c73": "work/patched/chasey_7673/mt_wifi",
+          }
+
+          H72, C72, H73, C73 = TREES["h72"], TREES["c72"], TREES["h73"], TREES["c73"]
+          for k, p in TREES.items():
+              if not os.path.isdir(p):
+                  raise SystemExit(f"MISSING PATCHED TREE: {k} -> {p}")
+
+          out = []
+
+          def rd_raw(root, rel):
+              p = os.path.join(root, rel)
+              if not os.path.isfile(p):
+                  return b""
+              with open(p, "rb") as f:
+                  return f.read()
+
+          def rd(root, rel):
+              return rd_raw(root, rel).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+
+          def strip_c_comments_and_strings(line, in_block):
+              res, i, n = [], 0, len(line)
+              while i < n:
+                  if in_block:
+                      end = line.find("*/", i)
+                      if end == -1:
+                          return "".join(res), True
+                      in_block = False
+                      i = end + 2
+                  elif line[i:i+2] == "/*":
+                      in_block = True
+                      i += 2
+                  elif line[i:i+2] == "//":
+                      break
+                  elif line[i] in ('"', "'"):
+                      q = line[i]
+                      i += 1
+                      while i < n:
+                          if line[i] == "\\":
+                              i += 2
+                          elif line[i] == q:
+                              i += 1
+                              break
+                          else:
+                              i += 1
+                  else:
+                      res.append(line[i])
+                      i += 1
+              return "".join(res), in_block
+
+          RET_PREFIX_RE = re.compile(
+              r"^(?:static|inline|extern|const|struct|union|enum|unsigned|signed|VOID|BOOLEAN|INT|UINT|USHORT|UCHAR|NDIS_STATUS|ULONG|INT32|UINT8|UINT16|UINT32)\b"
+          )
+          BAD_PREFIX_RE = re.compile(r"\b(?:if|else|while|for|switch|case|return)\b")
+
+          def find_c_func(root, rel, name, max_lines=280):
+              lines = rd(root, rel)
+              pat = re.compile(rf"^(\s*(?:[A-Za-z_][\w\s\*]*\s+)?){re.escape(name)}\s*\(")
+              for i, l in enumerate(lines):
+                  s_l = l.lstrip()
+                  if not s_l or s_l.startswith(("#", "/", "*")):
+                      continue
+                  m = pat.match(l)
+                  if not m:
+                      continue
+                  prefix = m.group(1)
+                  if BAD_PREFIX_RE.search(prefix):
+                      continue
+                  sig_end, found_brace, in_blk = None, False, False
+                  for k in range(i, min(len(lines), i + 25)):
+                      clean, in_blk = strip_c_comments_and_strings(lines[k], in_blk)
+                      if "{" in clean:
+                          sig_end, found_brace = k, True
+                          break
+                      if ";" in clean:
+                          break
+                  if not found_brace:
+                      continue
+                  prev_is_ret = (
+                      i > 0
+                      and bool(RET_PREFIX_RE.match(lines[i - 1].strip()))
+                      and not lines[i - 1].strip().endswith((";", "{", "}", "*/", ":"))
+                  )
+                  if l[0] in (" ", "\t"):
+                      if not (RET_PREFIX_RE.match(prefix.strip()) or prev_is_ret or lines[sig_end].startswith("{")):
+                          continue
+                  start = i - 1 if prev_is_ret else i
+                  depth, in_blk = 0, False
+                  for j in range(sig_end, min(len(lines), sig_end + max_lines)):
+                      clean, in_blk = strip_c_comments_and_strings(lines[j], in_blk)
+                      depth += clean.count("{") - clean.count("}")
+                      if depth == 0 and j >= sig_end:
+                          return start + 1, j + 1
+                  return start + 1, min(len(lines), sig_end + max_lines)
+              return 0, 0
+
+          def dump_slice(title, root, rel, s, e):
+              lines = rd(root, rel)
+              if not lines or s <= 0:
+                  out.append(f"\n=== {title} ({rel}): NOT FOUND ===")
+                  return
+              out.append(f"\n=== {title} ({rel} L{s}-L{min(len(lines), e)}) ===")
+              for idx in range(max(1, s), min(len(lines), e) + 1):
+                  out.append(f"{idx:5d}: {lines[idx-1]}")
+
+          def dump_func(title, root, rel, name, max_lines=280):
+              s, e = find_c_func(root, rel, name, max_lines)
+              dump_slice(f"{title}::{name}", root, rel, s, e)
+              return s, e
+
+          def dump_func_diff(title, r1, r2, rel, name, max_lines=320):
+              s1, e1 = find_c_func(r1, rel, name, max_lines)
+              s2, e2 = find_c_func(r2, rel, name, max_lines)
+              if not s1 or not s2:
+                  out.append(f"\n=== DIFF {title}::{name} ({rel}): NOT FOUND ({s1},{s2}) ===")
+                  return
+              a, b = rd(r1, rel)[s1-1:e1], rd(r2, rel)[s2-1:e2]
+              diff = list(difflib.unified_diff(a, b, fromfile=f"A/{rel}@L{s1}", tofile=f"B/{rel}@L{s2}", lineterm="", n=3))
+              out.append(f"\n=== DIFF {title}::{name} ({rel} L{s1}-L{e1} vs L{s2}-L{e2}, off={s2-s1:+d}, {len(diff)} lines) ===")
+              out.extend(diff if diff else ["(IDENTICAL)"])
+
+          # [0] EOL, upstream patch -p1 prefix, 6-tree rrm.c & sta/sanity.c
+          out.append("=== [0] EOL, PATCH PREFIX & 6-TREE RRM/RSNXE ===")
+          for rel in [
+              "embedded/common/cmm_info_element.c", "embedded/security/cmm_wpa.c",
+              "embedded/security/owe.c", "embedded/security/sae.c",
+              "embedded/fsm/ap_mgmt_assoc.c", "embedded/fsm/ap_mgmt_auth.c",
+              "embedded/common/cmm_data.c", "embedded/common/ft.c",
+              "embedded/sta/sanity.c", "embedded/common/rrm.c",
+          ]:
+              raw = rd_raw(H72, rel)
+              crlf = raw.count(b"\r\n")
+              lf_only = raw.count(b"\n") - crlf
+              out.append(f"EOL h72/{rel}: CRLF={crlf}, LF_only={lf_only}")
+
+          seen_dirs = set()
+          for pf in sorted(glob.glob("work/**/*.patch", recursive=True)):
+              d = os.path.dirname(pf)
+              if d in seen_dirs:
+                  continue
+              seen_dirs.add(d)
+              with open(pf, "r", encoding="utf-8", errors="replace") as f:
+                  hdrs = [l for l in f.read().splitlines()[:35] if l.startswith(("--- ", "+++ "))][:2]
+              out.append(f"PATCH_HDR {pf}: {hdrs}")
+
+          for k, root in TREES.items():
+              rrm = rd(root, "embedded/common/rrm.c")
+              hits = [i + 1 for i, l in enumerate(rrm) if "ssidbuf[SsidLen]" in l]
+              sbuf_hits = [f"L{i+1}:{l.strip()}" for i, l in enumerate(rrm) if "ssidbuf" in l]
+              out.append(f"RRM_NUL {k}: L{hits} | ssidbuf_refs={sbuf_hits[:6]}")
+              for h in hits[:1]:
+                  dump_slice(f"{k} rrm.c RRM_NUL", root, "embedded/common/rrm.c", h - 8, h + 5)
+
+          for k, root in [("h72", H72), ("c72", C72), ("h73", H73), ("c73", C73)]:
+              san = rd(root, "embedded/sta/sanity.c")
+              shits = [i + 1 for i, l in enumerate(san) if "case IE_RSNXE:" in l]
+              out.append(f"SANITY_RSNXE {k}: L{shits}")
+              if shits:
+                  dump_slice(f"{k} sta/sanity.c RSNXE..EXT", root, "embedded/sta/sanity.c", shits[0] - 2, shits[0] + 44)
+
+          # [1] B1 & R5: CalculateMIC, WpaMessageSanity, EAPOL structs, WpaEAPOLKeyAction & wpa_pair_msg1_ready
+          dump_func("h72", H72, "embedded/security/cmm_wpa.c", "CalculateMIC", 120)
+          dump_func_diff("h72 vs h73", H72, H73, "embedded/security/cmm_wpa.c", "CalculateMIC", 120)
+          dump_func_diff("h72 vs c73", H72, C73, "embedded/security/cmm_wpa.c", "CalculateMIC", 120)
+          dump_func("h72", H72, "embedded/security/cmm_wpa.c", "WpaMessageSanity", 220)
+          dump_func_diff("h72 vs h73", H72, H73, "embedded/security/cmm_wpa.c", "WpaMessageSanity", 220)
+          dump_func_diff("h72 vs c73", H72, C73, "embedded/security/cmm_wpa.c", "WpaMessageSanity", 220)
+          dump_func_diff("h72 vs h73", H72, H73, "embedded/security/cmm_wpa.c", "WpaEAPOLKeyAction", 320)
+          dump_func_diff("h72 vs c73", H72, C73, "embedded/security/cmm_wpa.c", "WpaEAPOLKeyAction", 320)
+          dump_func("c73", C73, "embedded/security/cmm_wpa.c", "wpa_pair_msg1_ready", 80)
+
+          for pat, tag in [
+              (r"\bBody_Len\b", "EAPOL_PACKET"),
+              (r"\bKeyInfo\b", "KEY_DESCRIPTER"),
+              (r"\bKeyDescVer\b", "KEY_INFO"),
+              (r"\bext_id_ecdh\b", "EXT_ECDH_PARAMETER_IE"),
+          ]:
+              for hf in sorted(glob.glob(os.path.join(H72, "embedded/include/**/*.h"), recursive=True)):
+                  rel = os.path.relpath(hf, H72)
+                  ls = rd(H72, rel)
+                  hit = next((i for i, l in enumerate(ls) if re.search(pat, l) and any(t in l for t in ("UCHAR", "UINT", "KEY_INFO", "USHORT"))), None)
+                  if hit is not None:
+                      dump_slice(f"STRUCT {tag}", H72, rel, hit - 8, hit + 24)
+                      break
+
+          # [2] R4: de_fragment_data_pkt callers, h72 vs h73 diff, RESET_FRAGFRAME & FRAGMENT_FRAME
+          dump_func_diff("h72 vs h73", H72, H73, "embedded/common/cmm_data.c", "de_fragment_data_pkt", 260)
+          out.append("\n=== [2] de_fragment_data_pkt CALLERS ===")
+          for cf in sorted(glob.glob(os.path.join(H72, "embedded/**/*.c"), recursive=True)):
+              rel = os.path.relpath(cf, H72)
+              for i, l in enumerate(rd(H72, rel)):
+                  if "de_fragment_data_pkt(" in l and "RTMP_ADAPTER" not in l and not l.lstrip().startswith(("VOID", "void", "*", "/")):
+                      dump_slice(f"CALLER {rel}@L{i+1}", H72, rel, i - 12, i + 30)
+
+          for pat, tag in [(r"#define\s+RESET_FRAGFRAME\b", "RESET_FRAGFRAME"), (r"\bLastFrag\b", "FRAGMENT_FRAME")]:
+              for hf in sorted(glob.glob(os.path.join(H72, "embedded/include/**/*.h"), recursive=True)):
+                  rel = os.path.relpath(hf, H72)
+                  ls = rd(H72, rel)
+                  hit = next((i for i, l in enumerate(ls) if re.search(pat, l)), None)
+                  if hit is not None:
+                      dump_slice(f"DEF {tag}", H72, rel, hit - 5, hit + 22)
+                      break
+
+          # [3] P2/P5 & P8b: sae_get_pmk_cache, ap_mgmt_assoc locals & anchors (h72, h73, c73)
+          dump_func("h72", H72, "embedded/security/sae.c", "sae_get_pmk_cache", 90)
+          dump_func_diff("h72 vs h73", H72, H73, "embedded/security/sae.c", "sae_get_pmk_cache", 90)
+          dump_func_diff("h72 vs c73", H72, C73, "embedded/security/sae.c", "sae_get_pmk_cache", 90)
+
+          s_as, _ = find_c_func(H72, "embedded/fsm/ap_mgmt_assoc.c", "ap_cmm_peer_assoc_req_action", 950)
+          dump_slice("h72 ap_cmm_peer_assoc_req_action locals", H72, "embedded/fsm/ap_mgmt_assoc.c", s_as, s_as + 55)
+          h72_as = rd(H72, "embedded/fsm/ap_mgmt_assoc.c")
+          for h in [i + 1 for i, l in enumerate(h72_as) if "wdev->SecConfig.PMK" in l][:2]:
+              dump_slice(f"h72 ap_mgmt_assoc [wdev->SecConfig.PMK]@L{h}", H72, "embedded/fsm/ap_mgmt_assoc.c", h - 18, h + 30)
+
+          for tag, root in [("h73", H73), ("c73", C73)]:
+              as_ls = rd(root, "embedded/fsm/ap_mgmt_assoc.c")
+              for kw in ["WPAValidateRSNIE(", "WdevBandIdx", "bAssocSkip == TRUE", "wdev->SecConfig.PMK"]:
+                  hits = [i + 1 for i, l in enumerate(as_ls) if kw in l]
+                  for h in hits[:2]:
+                      pad_b, pad_a = (8, 55) if kw == "WPAValidateRSNIE(" else (10, 22)
+                      dump_slice(f"{tag} ap_mgmt_assoc [{kw}]@L{h}", root, "embedded/fsm/ap_mgmt_assoc.c", h - pad_b, h + pad_a)
+
+          # [4] P8a & P8c: ap_mgmt_auth locals + auth_failure + h73 & c73 anchors
+          for tag, root in [("h72", H72), ("h73", H73), ("c73", C73)]:
+              s_au, e_au = find_c_func(root, "embedded/fsm/ap_mgmt_auth.c", "ap_peer_auth_req_at_idle_action", 650)
+              if tag == "h72":
+                  dump_slice("h72 ap_peer_auth_req_at_idle_action locals", root, "embedded/fsm/ap_mgmt_auth.c", s_au, s_au + 55)
+              au_ls = rd(root, "embedded/fsm/ap_mgmt_auth.c")
+              for i in range(max(0, s_au - 1), min(len(au_ls), e_au)):
+                  if au_ls[i].strip().startswith("auth_failure:"):
+                      dump_slice(f"{tag} ap_mgmt_auth auth_failure", root, "embedded/fsm/ap_mgmt_auth.c", i - 4, i + 38)
+                      break
+              if tag != "h72":
+                  dump_slice(f"{tag} ap_mgmt_auth PMF/Cross-BSS", root, "embedded/fsm/ap_mgmt_auth.c", s_au + 65, s_au + 195)
+                  rsn_hits = [i + 1 for i, l in enumerate(au_ls) if "case IE_RSN:" in l]
+                  for h in rsn_hits[:1]:
+                      dump_slice(f"{tag} ap_mgmt_auth FT IE_RSN@L{h}", root, "embedded/fsm/ap_mgmt_auth.c", h - 4, h + 22)
+
+          # [5] R6b/R6c/R6d: FT_RRB & FT_ACTION structs + ft.c diffs
+          for pat, tag in [(r"\bFTActLen\b", "FT_RRB"), (r"\bStaMac\b", "FT_ACTION")]:
+              for hf in sorted(glob.glob(os.path.join(H72, "embedded/include/**/*.h"), recursive=True)):
+                  rel = os.path.relpath(hf, H72)
+                  ls = rd(H72, rel)
+                  hit = next((i for i, l in enumerate(ls) if re.search(pat, l) and ("UCHAR" in l or "UINT" in l)), None)
+                  if hit is not None:
+                      dump_slice(f"STRUCT {tag}", H72, rel, hit - 10, hit + 16)
+                      break
+          dump_func_diff("h72 vs h73", H72, H73, "embedded/common/ft.c", "FT_RrbHandler", 140)
+          dump_func_diff("h72 vs c73", H72, C73, "embedded/common/ft.c", "FT_RrbHandler", 140)
+          dump_func_diff("h73 vs c73", H73, C73, "embedded/common/ft.c", "FT_CalculateMIC", 120)
+
+          # [6] P9: owe_calculate_pmkid & process_ecdh_element tail + c73 diff
+          dump_func("h72", H72, "embedded/security/owe.c", "owe_calculate_pmkid", 90)
+          s_ecdh, e_ecdh = find_c_func(H72, "embedded/security/owe.c", "process_ecdh_element", 240)
+          if s_ecdh:
+              dump_slice("h72 owe process_ecdh_element tail", H72, "embedded/security/owe.c", max(s_ecdh, e_ecdh - 45), e_ecdh)
+          else:
+              out.append("\n=== h72 owe process_ecdh_element tail: NOT FOUND ===")
+          dump_func_diff("h72 vs c73", H72, C73, "embedded/security/owe.c", "process_ecdh_element", 240)
+
+          # Chunk into <= 28 KB files in work/out/ with hard guardrails & guide
+          chunks, cur, cur_len = [], [], 0
+          for line in out:
+              b = len((line + "\n").encode("utf-8"))
+              if cur and cur_len + b > CHUNK_TARGET_BYTES:
+                  chunks.append(cur)
+                  cur, cur_len = [], 0
+              cur.append(line)
+              cur_len += b
+          if cur:
+              chunks.append(cur)
+
+          n = len(chunks)
+          written_06 = []
+          for idx, ch in enumerate(chunks, 1):
+              fname = "06_zero_blindspot_anchors.txt" if n == 1 else f"06_zero_blindspot_anchors_p{idx}of{n}.txt"
+              body = "\n".join(ch) + "\n"
+              sha8 = hashlib.sha256(body.encode("utf-8")).hexdigest()[:8]
+              final = (
+                  f"=== FILE: {fname} | PART {idx}/{n} | BODY_LINES: {len(ch)} ===\n"
+                  + body
+                  + f"\n=== EOF: {fname} | SHA256_8: {sha8} ===\n"
+              )
+              final_bytes = final.encode("utf-8")
+              if len(final_bytes) > MAX_FILE_BYTES:
+                  raise SystemExit(f"SAFETY GUARD VIOLATION: {fname} is {len(final_bytes)} bytes > {MAX_FILE_BYTES}")
+              with open(os.path.join(OUT_DIR, fname), "wb") as f:
+                  f.write(final_bytes)
+              written_06.append((fname, len(final_bytes), len(ch) + 2, sha8))
+
+          batches, cur_b, cur_sz = [], [], 0
+          for item in written_06:
+              fname, sz, lines_n, sha8 = item
+              if cur_b and (len(cur_b) >= MAX_BATCH_FILES or cur_sz + sz > MAX_BATCH_BYTES):
+                  batches.append((cur_b, cur_sz))
+                  cur_b, cur_sz = [], 0
+              cur_b.append(item)
+              cur_sz += sz
+          if cur_b:
+              batches.append((cur_b, cur_sz))
+
+          guide = [
+              "=== 06 ZERO-BLINDSPOT ANCHORS SAFE UPLOAD GUIDE (HARD GUARDRAILS VERIFIED) ===",
+              f"Policy: <= {MAX_FILE_BYTES//1024} KB/file | <= {MAX_BATCH_BYTES//1024} KB/batch | <= {MAX_BATCH_FILES} files/batch",
+              f"Total generated files: {len(written_06)} | Total upload batches: {len(batches)}",
+              "",
+          ]
+          for bi, (items, bsz) in enumerate(batches, 1):
+              guide.append(f"## Batch {bi} ({len(items)} files, {bsz/1024:.1f} KB total):")
+              for fname, sz, lines_n, sha8 in items:
+                  guide.append(f"  - {fname:42s} | {sz/1024:5.1f} KB | {lines_n:4d} lines | EOF_SHA8={sha8}")
+              guide.append("")
+          guide.append("=== EOF: 00_UPLOAD_GUIDE_06.txt ===")
+          guide_text = "\n".join(guide) + "\n"
+
+          with open(os.path.join(OUT_DIR, "00_UPLOAD_GUIDE_06.txt"), "w", encoding="utf-8", newline="\n") as f:
+              f.write(guide_text)
+          print(guide_text)
+          sp = os.environ.get("GITHUB_STEP_SUMMARY")
+          if sp:
+              with open(sp, "a", encoding="utf-8") as sf:
+                  sf.write("```text\n" + guide_text + "```\n")
+          PYEOF_06
+          python3 work/gen_06_anchors.py
+
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
