@@ -896,6 +896,206 @@ jobs:
           write_chunked("04_postpatch_assoc_auth_residual", m4_sections)
 
           # ------------------------------------------------------------------
+          # MODULE 05: Final Patch Anchors (Zero-Blindspot Contexts for Layer A + B)
+          # ------------------------------------------------------------------
+          import difflib, re
+
+          def m5_slice(lines, start, end):
+              lo = max(1, start)
+              hi = min(len(lines), end)
+              buf = [f"--- SLICE L{lo}-L{hi} ---"]
+              for idx in range(lo, hi + 1):
+                  buf.append(f"{idx:5d}: {lines[idx - 1]}")
+              return "\n".join(buf)
+
+          def m5_find_first(lines, pat, default=1):
+              for idx, line in enumerate(lines, 1):
+                  if re.search(pat, line):
+                      return idx
+              return default
+
+          def m5_diff_around(rel, t1, t2, pat, before=5, after=65):
+              l1 = read_lines(ROOTS[t1], rel)
+              l2 = read_lines(ROOTS[t2], rel)
+              p1 = m5_find_first(l1, pat, 1)
+              p2 = m5_find_first(l2, pat, 1)
+              s1, e1 = max(1, p1 - before), min(len(l1), p1 + after)
+              s2, e2 = max(1, p2 - before), min(len(l2), p2 + after)
+              diff = list(difflib.unified_diff(
+                  l1[s1 - 1:e1], l2[s2 - 1:e2],
+                  fromfile=f"{t1}/{rel}@L{s1}",
+                  tofile=f"{t2}/{rel}@L{s2}",
+                  lineterm="", n=3
+              ))
+              return "\n".join(diff) if diff else f"[{t1}@L{p1} vs {t2}@L{p2}] IDENTICAL"
+
+          def m5_grep_structs(root, rel_list, pat, after=24, max_hits=8):
+              chunks = []
+              for rel in rel_list:
+                  fp = os.path.join(root, rel)
+                  if not os.path.isfile(fp):
+                      continue
+                  ls = read_lines(root, rel)
+                  for idx, line in enumerate(ls):
+                      if re.search(pat, line):
+                          chunks.append(f"[{rel} L{idx + 1}]\n" + m5_slice(ls, idx + 1, idx + 1 + after))
+                          if len(chunks) >= max_hits:
+                              return "\n\n".join(chunks)
+              return "\n\n".join(chunks) if chunks else "(no struct match)"
+
+          def m5_grep_lines(root, rel_list, pat, max_hits=25):
+              hits = []
+              for rel in rel_list:
+                  fp = os.path.join(root, rel)
+                  if not os.path.isfile(fp):
+                      continue
+                  ls = read_lines(root, rel)
+                  for idx, line in enumerate(ls, 1):
+                      if re.search(pat, line):
+                          hits.append(f"{rel}:{idx}: {line.rstrip()}")
+                          if len(hits) >= max_hits:
+                              return "\n".join(hits)
+              return "\n".join(hits) if hits else "(no line match)"
+
+          m5_sections = []
+
+          # 5.1 ap_mgmt_assoc.c: L620-670, PMK/OWE/PMF sites, chasey ap_validate_sae_assoc, R1/R2 diff, struct fields
+          m5_sections.append((
+              "[ANCHOR 5.1a] hanwckf_7672 ap_mgmt_assoc.c :: L620-L670 & PMK / build_owe_dh_ie / PMF_MlmeSAQueryReq",
+              m5_slice(assoc72, 620, 670) + "\n\n[PMK hits]\n" +
+              extract_keyword_windows(assoc72, r"SecConfig\.PMK\b", before=10, after=14, max_hits=8) +
+              "\n\n[build_owe_dh_ie & PMF_MlmeSAQueryReq hits]\n" +
+              extract_keyword_windows(assoc72, r"build_owe_dh_ie\(|PMF_MlmeSAQueryReq\(", before=10, after=14, max_hits=8)
+          ))
+          assoc_c73 = read_lines(ROOTS["chasey_7673"], "embedded/fsm/ap_mgmt_assoc.c")
+          _, _, c73_sae_val = extract_c_function(assoc_c73, "ap_validate_sae_assoc", max_lines=100)
+          m5_sections.append((
+              "[ANCHOR 5.1b] ap_mgmt_assoc.c :: IE_WLAN_EXTENSION/IE_ADD_HT (7672 vs 7673) & chasey ap_validate_sae_assoc",
+              m5_diff_around("embedded/fsm/ap_mgmt_assoc.c", "hanwckf_7672", "hanwckf_7673", r"case IE_EXTENSION_ID_ECDH:", before=10, after=65) +
+              "\n\n[chasey_7673 ap_validate_sae_assoc]\n" + c73_sae_val
+          ))
+          hdr_list_sec = [
+              "embedded/include/security/wpa_cmm.h",
+              "embedded/include/security/sae_cmm.h",
+              "embedded/include/security/owe_cmm.h",
+              "embedded/include/rtmp.h",
+              "embedded/include/dot11_base.h",
+          ]
+          m5_sections.append((
+              "[ANCHOR 5.1c] hanwckf_7672 headers :: ECDH/PMKID structs & SAE/OCI symbols",
+              m5_grep_structs(
+                  ROOTS["hanwckf_7672"], hdr_list_sec,
+                  r"^\s*(typedef\s+)?struct\s+(_EXT_ECDH_IE|_ECDH_IE|_BSSID_INFO|_PMKID_CACHE_ENTRY)\b",
+                  after=24, max_hits=6
+              ) + "\n\n[symbol grep]\n" + m5_grep_lines(
+                  ROOTS["hanwckf_7672"], hdr_list_sec,
+                  r"\b(sae_authenticated|is_sae|MAX_OCI_LEN|PMKID_CACHE_ENTRY|EXT_ECDH_IE)\b",
+                  max_hits=25
+              )
+          ))
+
+          # 5.2 cmm_wpa.c: wpa_rsne_sanity, CalculateMIC, WPAGroupRekey, WpaEAPOLKeyAction top, PeerGroupMsg2Action
+          _, _, rsne_san_b = extract_c_function(wpa72, "wpa_rsne_sanity", max_lines=160)
+          d_rsne_san = func_diff_trees("embedded/security/cmm_wpa.c", "wpa_rsne_sanity", "hanwckf_7672", "hanwckf_7673")
+          m5_sections.append((
+              "[ANCHOR 5.2a] cmm_wpa.c :: wpa_rsne_sanity (hanwckf_7672 + 7672 vs 7673)",
+              rsne_san_b + "\n" + d_rsne_san
+          ))
+          _, _, calc_mic_b = extract_c_function(wpa72, "CalculateMIC", max_lines=100)
+          _, _, grp_rekey_b = extract_c_function(wpa72, "WPAGroupRekey", max_lines=90)
+          m5_sections.append((
+              "[ANCHOR 5.2b] cmm_wpa.c :: CalculateMIC & WPAGroupRekey (hanwckf_7672)",
+              calc_mic_b + "\n\n" + grp_rekey_b
+          ))
+          wpa_act_s, _, _ = extract_c_function(wpa72, "WpaEAPOLKeyAction", max_lines=220)
+          if not isinstance(wpa_act_s, int) or wpa_act_s <= 0:
+              wpa_act_s = 7470
+          _, _, grp_m2_b = extract_c_function(wpa72, "PeerGroupMsg2Action", max_lines=140)
+          m5_sections.append((
+              "[ANCHOR 5.2c] cmm_wpa.c :: WpaEAPOLKeyAction top & PeerGroupMsg2Action (hanwckf_7672)",
+              m5_slice(wpa72, wpa_act_s, wpa_act_s + 100) + "\n\n" + grp_m2_b
+          ))
+
+          # 5.3 cmm_data.c: de_fragment_data_pkt head + tail (hanwckf_7672 vs chasey_7673)
+          data_c73 = read_lines(ROOTS["chasey_7673"], "embedded/common/cmm_data.c")
+          df_h72_s, df_h72_e, _ = extract_c_function(data72, "de_fragment_data_pkt", max_lines=280)
+          if not isinstance(df_h72_s, int) or df_h72_s <= 0:
+              df_h72_s, df_h72_e = 4125, 4345
+          df_c73_s, df_c73_e, _ = extract_c_function(data_c73, "de_fragment_data_pkt", max_lines=280)
+          if not isinstance(df_c73_s, int) or df_c73_s <= 0:
+              df_c73_s, df_c73_e = 4125, 4355
+          m5_sections.append((
+              "[ANCHOR 5.3a] cmm_data.c :: de_fragment_data_pkt head & tail (hanwckf_7672)",
+              m5_slice(data72, df_h72_s, df_h72_s + 45) + "\n\n" +
+              m5_slice(data72, max(df_h72_s + 115, df_h72_e - 100), df_h72_e)
+          ))
+          m5_sections.append((
+              "[ANCHOR 5.3b] cmm_data.c :: de_fragment_data_pkt head & tail (chasey_7673)",
+              m5_slice(data_c73, df_c73_s, df_c73_s + 48) + "\n\n" +
+              m5_slice(data_c73, max(df_c73_s + 115, df_c73_e - 105), df_c73_e)
+          ))
+
+          # 5.4 Layer A + FT: parse_ht_info_ie, FT_CalculateMIC, FT structs, FT IE_RSN sites
+          ie72 = read_lines(ROOTS["hanwckf_7672"], "embedded/common/cmm_info_element.c")
+          _, _, ht_ie_b = extract_c_function(ie72, "parse_ht_info_ie", max_lines=70)
+          d_ht_ie = func_diff_trees("embedded/common/cmm_info_element.c", "parse_ht_info_ie", "hanwckf_7672", "hanwckf_7673")
+          m5_sections.append((
+              "[ANCHOR 5.4a] cmm_info_element.c :: parse_ht_info_ie (hanwckf_7672 + 7672 vs 7673)",
+              ht_ie_b + "\n" + d_ht_ie
+          ))
+          _, _, ft_mic_b = extract_c_function(ft72, "FT_CalculateMIC", max_lines=160)
+          d_ft_mic = func_diff_trees("embedded/common/ft.c", "FT_CalculateMIC", "hanwckf_7672", "hanwckf_7673")
+          m5_sections.append((
+              "[ANCHOR 5.4b] ft.c :: FT_CalculateMIC (hanwckf_7672 + 7672 vs 7673)",
+              ft_mic_b + "\n" + d_ft_mic
+          ))
+          m5_sections.append((
+              "[ANCHOR 5.4c] FT structs & FT IE_RSN copy anchors (hanwckf_7672)",
+              m5_grep_structs(
+                  ROOTS["hanwckf_7672"],
+                  ["embedded/include/ft_cmm.h", "embedded/include/ft.h", "embedded/include/dot11r_ft.h"],
+                  r"^\s*(typedef\s+)?struct\s+(_FT_RRB|_FT_ACTION|_FT_FTIE_INFO)\b",
+                  after=26, max_hits=6
+              ) + "\n\n[ap_mgmt_auth.c L120-L152]\n" + m5_slice(auth72, 120, 152) +
+              "\n\n[ft.c L278-L310]\n" + m5_slice(ft72, 278, 310)
+          ))
+
+          # 5.5 owe.c process_ecdh_element + ecc_point_find_by_x
+          owe72 = read_lines(ROOTS["hanwckf_7672"], "embedded/security/owe.c")
+          ecc_c_path = os.path.join(ROOTS["hanwckf_7672"], "embedded/security/ecc.c")
+          ecc_proto = m5_grep_lines(
+              ROOTS["hanwckf_7672"],
+              ["embedded/include/security/ecc.h", "embedded/security/ecc.c"],
+              r"ecc_point_find_by_x",
+              max_hits=10
+          )
+          ecc_body = ""
+          if os.path.isfile(ecc_c_path):
+              ecc72 = read_lines(ROOTS["hanwckf_7672"], "embedded/security/ecc.c")
+              _, _, ecc_body = extract_c_function(ecc72, "ecc_point_find_by_x", max_lines=90)
+          m5_sections.append((
+              "[ANCHOR 5.5] owe.c :: process_ecdh_element L155-L315 & ecc_point_find_by_x",
+              m5_slice(owe72, 155, 315) + "\n\n[ecc_point_find_by_x refs]\n" + ecc_proto + "\n\n" + ecc_body
+          ))
+
+          # 5.6 rrm.c (hanwckf_7672 vs yuzhii0718_7672), sta/sanity.c RSNXE, ap_mgmt_auth.c locals L575-625
+          rrm72 = read_lines(ROOTS["hanwckf_7672"], "embedded/common/rrm.c")
+          y72_root = ROOTS.get("yuzhii0718_7672", ROOTS["hanwckf_7672"])
+          rrm_y72 = read_lines(y72_root, "embedded/common/rrm.c")
+          sta_san72 = read_lines(ROOTS["hanwckf_7672"], "embedded/sta/sanity.c")
+          m5_sections.append((
+              "[ANCHOR 5.6] rrm.c (h72 vs y72), sta/sanity.c RSNXE, ap_mgmt_auth.c L575-L625",
+              "[hanwckf_7672 rrm.c]\n" + m5_slice(rrm72, 815, 852) +
+              "\n\n[yuzhii0718_7672 rrm.c]\n" + m5_slice(rrm_y72, 815, 852) +
+              "\n\n[hanwckf_7672 sta/sanity.c]\n" + m5_slice(sta_san72, 370, 408) +
+              "\n\n[hanwckf_7672 vs hanwckf_7673 sta/sanity.c RSNXE diff]\n" +
+              m5_diff_around("embedded/sta/sanity.c", "hanwckf_7672", "hanwckf_7673", r"rsnxe_ie_len", before=12, after=16) +
+              "\n\n[hanwckf_7672 ap_mgmt_auth.c locals]\n" + m5_slice(auth72, 575, 625)
+          ))
+
+          write_chunked("05_postpatch_final_patch_anchors", m5_sections)
+
+          # ------------------------------------------------------------------
           # Build Batch Upload Guide (hard <= MAX_FILE_BYTES, <= MAX_BATCH_BYTES, <= 4 files)
           # ------------------------------------------------------------------
           batches, cur_b, cur_sz = [], [], 0
