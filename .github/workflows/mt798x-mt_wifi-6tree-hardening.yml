@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           mkdir -p work/repos work/tarballs work/patched work/verify_trees work/generated_patches work/out_hardening
 
-          git clone --depth=1 --filter=blob:none --branch openwrt-21.02 --single-branch https://github.com/hanwckf/immortalwrt-mt798x.git work/repos/hanwckf
+          git clone --depth=1 --branch openwrt-21.02 https://github.com/hanwckf/immortalwrt-mt798x.git work/repos/hanwckf
           git clone --depth=1 --branch openwrt-21.02 https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf.git work/repos/yuzhii0718
           git clone --depth=1 https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git work/repos/chasey
 
