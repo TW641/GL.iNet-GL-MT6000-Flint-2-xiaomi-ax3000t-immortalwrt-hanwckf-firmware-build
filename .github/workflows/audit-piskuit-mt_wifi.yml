@@ -281,14 +281,40 @@ jobs:
                       return os.path.dirname(mt_wifi_root), mt_wifi_root
               raise SystemExit(f"Cannot locate mt_wifi root under {extract_dir}")
 
-          def detect_strip(patch_path):
+          def strip_path(path_str, p):
+              norm = re.sub(r"/+", "/", path_str)
+              if p == 0:
+                  return norm
+              parts = norm.split("/", p)
+              return parts[p] if len(parts) > p else ""
+
+          def detect_strip(patch_path, pkg_dir):
+              targets = []
               with open(patch_path, "r", errors="replace") as f:
                   for line in f:
-                      if line.startswith("+++ "):
-                          target = line[4:].strip().split("\t")[0].split(" ")[0]
-                          if target.startswith(("mt_wifi/", "mt_wifi_ap/", "warp_driver/")):
-                              return "-p0"
-                          return "-p1"
+                      if line.startswith(("+++ ", "--- ")):
+                          raw = line[4:].strip().split("\t")[0].split(" ")[0]
+                          if raw and raw != "/dev/null":
+                              targets.append(raw)
+              # Pass 1: match real files on disk under pkg_dir (OpenWrt standard -p1 first)
+              best_p, best_hits = None, 0
+              for p in (1, 0, 2):
+                  hits = 0
+                  for t in targets:
+                      rel = strip_path(t, p)
+                      if rel and os.path.isfile(os.path.join(pkg_dir, rel)):
+                          hits += 1
+                  if hits > best_hits:
+                      best_hits, best_p = hits, p
+              if best_p is not None:
+                  return f"-p{best_p}"
+              # Pass 2: new-file-only patch -> match existing parent directory
+              for p in (1, 0, 2):
+                  for t in targets:
+                      rel = strip_path(t, p)
+                      parent = os.path.dirname(rel)
+                      if parent and os.path.isdir(os.path.join(pkg_dir, parent)):
+                          return f"-p{p}"
               return "-p1"
 
           def apply_patch_series(tree_id, driver_ver, patch_dir, strict_zero_fuzz):
@@ -315,29 +341,42 @@ jobs:
               }
               for p in patches:
                   bname = os.path.basename(p)
-                  strip = detect_strip(p)
-                  cmd0 = ["patch", strip, "--fuzz=0", "--batch", "--no-backup-if-mismatch", "-i", os.path.abspath(p)]
-                  res = subprocess.run(cmd0, cwd=pkg_dir, capture_output=True, text=True)
-                  out = (res.stdout or "") + "\n" + (res.stderr or "")
-                  if res.returncode == 0:
-                      has_off = bool(re.search(r"\boffset\s+-?\d+", out))
-                      if has_off:
+                  strip = detect_strip(p, pkg_dir)
+                  p_abs = os.path.abspath(p)
+                  # Dry-run with --fuzz=0 first to avoid half-applied multi-file patches on fallback
+                  dry0 = subprocess.run(
+                      ["patch", strip, "--fuzz=0", "--dry-run", "--batch", "--no-backup-if-mismatch", "-i", p_abs],
+                      cwd=pkg_dir, capture_output=True, text=True
+                  )
+                  if dry0.returncode == 0:
+                      res = subprocess.run(
+                          ["patch", strip, "--fuzz=0", "--batch", "--no-backup-if-mismatch", "-i", p_abs],
+                          cwd=pkg_dir, capture_output=True, text=True
+                      )
+                      out = (res.stdout or "") + "\n" + (res.stderr or "")
+                      if res.returncode != 0:
+                          stats["failed_patches"].append((bname, out[-400:]))
+                          raise SystemExit(f"PATCH APPLY FAILED on {tree_id} :: {bname} ({strip})\n{out}")
+                      if re.search(r"\boffset\s+-?\d+", out):
                           stats["offset_patches"].append(bname)
                       else:
                           stats["zero_fuzz_zero_offset"] += 1
                   else:
+                      out0 = (dry0.stdout or "") + "\n" + (dry0.stderr or "")
                       if strict_zero_fuzz:
-                          stats["failed_patches"].append((bname, out[-400:]))
-                          raise SystemExit(f"STRICT 0-FUZZ APPLY FAILED on {tree_id} :: {bname}\n{out}")
-                      # Upstream 7673 fallback: allow OpenWrt quilt default fuzz=2 and record warning
-                      cmd_fb = ["patch", strip, "--fuzz=2", "--batch", "--no-backup-if-mismatch", "-i", os.path.abspath(p)]
-                      res2 = subprocess.run(cmd_fb, cwd=pkg_dir, capture_output=True, text=True)
+                          stats["failed_patches"].append((bname, out0[-400:]))
+                          raise SystemExit(f"STRICT 0-FUZZ APPLY FAILED on {tree_id} :: {bname} ({strip})\n{out0}")
+                      # Upstream 7673 fallback: allow OpenWrt quilt default fuzz=2 on clean tree
+                      res2 = subprocess.run(
+                          ["patch", strip, "--fuzz=2", "--batch", "--no-backup-if-mismatch", "-i", p_abs],
+                          cwd=pkg_dir, capture_output=True, text=True
+                      )
                       out2 = (res2.stdout or "") + "\n" + (res2.stderr or "")
                       if res2.returncode == 0:
                           stats["fuzz_patches"].append(bname)
                       else:
                           stats["failed_patches"].append((bname, out2[-400:]))
-                          raise SystemExit(f"PATCH APPLY FAILED on {tree_id} :: {bname}\n{out2}")
+                          raise SystemExit(f"PATCH APPLY FAILED on {tree_id} :: {bname} ({strip})\n{out2}")
               return mt_wifi_root, stats
 
           ROOTS = {}
