@@ -1,0 +1,1666 @@
+name: MT798x mt_wifi 6-Tree Security Patch Synthesis & Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_all_6_trees:
+        description: "Verify 0-fuzz/0-offset apply, C symbol gate & 24-check security re-audit on all 6 trees"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  synthesize-and-verify-6tree-patches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patch git curl tar xz-utils python3
+
+      # ========================================================================
+      # STEP 1: Fetch all 6 upstream sources & prepare clean post-patch baselines
+      # ========================================================================
+      - name: Fetch upstream repos & MediaTek 7.6.7.2 / 7.6.7.3 tarballs
+        run: |
+          set -euo pipefail
+          mkdir -p work/repos work/tarballs work/patched work/verify_trees work/generated_patches work/out_hardening
+
+          git clone --depth=1 --branch main https://github.com/hanwckf/immortalwrt-mt798x.git work/repos/hanwckf
+          git clone --depth=1 --branch openwrt-21.02 https://github.com/yuzhii0718/immortalwrt-mt798x.git work/repos/yuzhii0718
+          git clone --depth=1 --branch openwrt-21.02 https://github.com/chasey-dev/immortalwrt-mt798x.git work/repos/chasey
+
+          {
+            echo "=== Upstream Commits ==="
+            for r in hanwckf yuzhii0718 chasey; do
+              printf "%-12s : %s\n" "$r" "$(git -C work/repos/$r rev-parse HEAD)"
+            done
+          } | tee work/out_hardening/00_upstream_commits.txt
+
+          curl -fSL -o work/tarballs/mt_wifi_7672.tar.xz \
+            "https://github.com/hanwckf/immortalwrt-mt798x/releases/download/mt798x-feeds-20230428/mt_wifi-7.6.7.2-20230203-e3e717c0.tar.xz"
+          curl -fSL -o work/tarballs/mt_wifi_7673.tar.xz \
+            "https://github.com/hanwckf/immortalwrt-mt798x/releases/download/mt798x-feeds-20230428/mt_wifi-7.6.7.3-20230926-c28be657.tar.xz"
+
+      - name: Unpack & apply upstream OpenWrt patches to all 6 trees (baseline)
+        run: |
+          set -euo pipefail
+          apply_tree() {
+            local name="$1"
+            local tarball="$2"
+            local patch_dir="$3"
+            local dst="work/patched/${name}"
+            rm -rf "$dst"
+            mkdir -p "$dst"
+            tar -xJf "$tarball" -C "$dst" --strip-components=1
+            if [ -d "$patch_dir" ]; then
+              for p in "$patch_dir"/*.patch; do
+                [ -f "$p" ] || continue
+                patch -d "$dst" -p1 --fuzz=0 --no-backup-if-mismatch -s < "$p"
+              done
+            fi
+            echo "[BASELINE OK] $name ($(ls "$patch_dir"/*.patch 2>/dev/null | wc -l) upstream patches applied)"
+          }
+
+          apply_tree hanwckf_7672    work/tarballs/mt_wifi_7672.tar.xz work/repos/hanwckf/package/mtk/drivers/mt_wifi/patches
+          apply_tree yuzhii0718_7672 work/tarballs/mt_wifi_7672.tar.xz work/repos/yuzhii0718/package/mtk/drivers/mt_wifi/patches
+          apply_tree chasey_7672     work/tarballs/mt_wifi_7672.tar.xz work/repos/chasey/package/mtk/drivers/mt_wifi/patches
+          apply_tree hanwckf_7673    work/tarballs/mt_wifi_7673.tar.xz work/repos/hanwckf/package/mtk/drivers/mt_wifi/patches
+          apply_tree yuzhii0718_7673 work/tarballs/mt_wifi_7673.tar.xz work/repos/yuzhii0718/package/mtk/drivers/mt_wifi/patches
+          apply_tree chasey_7673     work/tarballs/mt_wifi_7673.tar.xz work/repos/chasey/package/mtk/drivers/mt_wifi/patches
+
+      # ========================================================================
+      # STEP 2: Audit BEFORE -> Synthesize 901-905 Patches -> Verify ALL 6 Trees
+      # ========================================================================
+      - name: Synthesize patches, verify 0-fuzz apply, symbol gate & 24-check re-audit
+        run: |
+          python3 - << 'PYEOF'
+          #!/usr/bin/env python3
+          import difflib
+          import hashlib
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          ROOTS = {
+              "hanwckf_7672":    "work/patched/hanwckf_7672/mt_wifi",
+              "yuzhii0718_7672": "work/patched/yuzhii0718_7672/mt_wifi",
+              "chasey_7672":     "work/patched/chasey_7672/mt_wifi",
+              "hanwckf_7673":    "work/patched/hanwckf_7673/mt_wifi",
+              "yuzhii0718_7673": "work/patched/yuzhii0718_7673/mt_wifi",
+              "chasey_7673":     "work/patched/chasey_7673/mt_wifi",
+          }
+
+          PATCH_OUT_ROOT = "work/generated_patches"
+          VERIFY_ROOT    = "work/verify_trees"
+          REPORT_DIR     = "work/out_hardening"
+
+          def rd(root, rel):
+              with open(os.path.join(root, rel), "r", encoding="utf-8", errors="replace") as f:
+                  return f.read()
+
+          def must_sub_once(text, old, new, label):
+              cnt = text.count(old)
+              if cnt != 1:
+                  raise RuntimeError(f"[{label}] expected exact 1 match, found {cnt}")
+              return text.replace(old, new, 1)
+
+          def must_regex_sub_once(text, pat, repl, label, flags=0):
+              matches = list(re.finditer(pat, text, flags))
+              if len(matches) != 1:
+                  raise RuntimeError(f"[{label}] regex expected 1 match, found {len(matches)}")
+              m = matches[0]
+              replacement = repl(m) if callable(repl) else m.expand(repl)
+              return text[:m.start()] + replacement + text[m.end():]
+
+          def find_func_span(text, func_name):
+              pat = re.compile(
+                  r"(?m)^(?:(?:static|inline|VOID|INT|UINT|USHORT|UCHAR|BOOLEAN|NDIS_STATUS|INT32|UINT32)\s+)*"
+                  + re.escape(func_name) + r"\s*\([^;]*?\)\s*\{"
+              )
+              m = pat.search(text)
+              if not m:
+                  raise RuntimeError(f"Function definition not found: {func_name}")
+              line_start = text.rfind("\n", 0, m.start()) + 1
+              if line_start > 0:
+                  prev_end = line_start - 1
+                  prev_start = text.rfind("\n", 0, prev_end) + 1
+                  prev_line = text[prev_start:prev_end].strip()
+                  if re.fullmatch(
+                      r"(?:static\s+|inline\s+)*(?:VOID|INT|UINT|USHORT|UCHAR|BOOLEAN|NDIS_STATUS|INT32|UINT32)",
+                      prev_line,
+                  ):
+                      line_start = prev_start
+              brace_open = m.end() - 1
+              depth = 0
+              in_str = None
+              in_line_c = False
+              in_blk_c = False
+              i = brace_open
+              n = len(text)
+              while i < n:
+                  ch = text[i]
+                  nxt = text[i + 1] if i + 1 < n else ""
+                  if in_line_c:
+                      if ch == "\n":
+                          in_line_c = False
+                  elif in_blk_c:
+                      if ch == "*" and nxt == "/":
+                          in_blk_c = False
+                          i += 1
+                  elif in_str:
+                      if ch == "\\":
+                          i += 1
+                      elif ch == in_str:
+                          in_str = None
+                  else:
+                      if ch == "/" and nxt == "/":
+                          in_line_c = True
+                          i += 1
+                      elif ch == "/" and nxt == "*":
+                          in_blk_c = True
+                          i += 1
+                      elif ch in ('"', "'"):
+                          in_str = ch
+                      elif ch == "{":
+                          depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0:
+                              end = i + 1
+                              if end < n and text[end] == "\n":
+                                  end += 1
+                              return line_start, end
+                  i += 1
+              raise RuntimeError(f"Unclosed brace in function: {func_name}")
+
+          def get_func(root, rel, func_name):
+              txt = rd(root, rel)
+              s, e = find_func_span(txt, func_name)
+              return txt[s:e]
+
+          def make_unified_diff(rel, old_text, new_text):
+              if old_text == new_text:
+                  return ""
+              return "".join(difflib.unified_diff(
+                  old_text.splitlines(keepends=True),
+                  new_text.splitlines(keepends=True),
+                  fromfile=f"a/mt_wifi/{rel}",
+                  tofile=f"b/mt_wifi/{rel}",
+                  n=3,
+              ))
+
+          # ======================================================================
+          # 24-CHECK STRICT SECURITY AUDIT MATRIX (BEFORE & AFTER)
+          # ======================================================================
+          AUDIT_KEYS = [
+              "P1_WPACheckAKM",
+              "P1b_WPACheckUcast",
+              "P2_P5_AssocPMK",
+              "P3_build_owe_dh_ie",
+              "P4_WPABuildPairMsg1",
+              "P6_owe_peer_pubkey",
+              "P7_delete_saeinstance",
+              "P8a_Auth_PMF",
+              "P8b_Assoc_PMF",
+              "P9_process_ecdh_owe",
+              "R1_parse_ht_info_ie",
+              "R2_IE_WLAN_EXT_ECDH",
+              "R3_wpa_rsne_sanity",
+              "R4a_defrag_bounds_leak",
+              "R4b_defrag_mixed_sec",
+              "R5a_EAPOL_MIC_Report",
+              "R5b_EAPOL_GroupRekey",
+              "R6a_FT_FillFtIeInfo",
+              "R6b_FT_CalculateMIC",
+              "R6c_FT_RrbHandler",
+              "R6d_FT_IE_RSN_bounds",
+              "B1_CalculateMIC_heap",
+              "B2_amsdu_wdev_null",
+              "B3_sta_sanity_rsnxe",
+          ]
+
+          def audit_tree(root):
+              res = {}
+
+              fn = get_func(root, "embedded/security/cmm_wpa.c", "WPACheckAKM")
+              res["P1_WPACheckAKM"] = "FIXED" if (
+                  ("Count != 1" in fn) and ("req_akm" in fn) and ("AKMMap &= self_akmmap" in fn)
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/security/cmm_wpa.c", "WPACheckUcast")
+              res["P1b_WPACheckUcast"] = "FIXED" if (
+                  ("Count != 1" in fn) and ("Count--;" not in fn)
+                  and ("PairwiseCipher &= pSecConfigSelf->PairwiseCipher" in fn)
+              ) else "VULN"
+
+              assoc = rd(root, "embedded/fsm/ap_mgmt_assoc.c")
+              res["P2_P5_AssocPMK"] = "FIXED" if (
+                  "IS_AKM_WPA3PSK(wdev->SecConfig.AKMMap) && IS_AKM_WPA3PSK(pEntry->SecConfig.AKMMap)" in assoc
+                  and "IS_AKM_OWE(wdev->SecConfig.AKMMap) && IS_AKM_OWE(pEntry->SecConfig.AKMMap)" in assoc
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/security/owe.c", "build_owe_dh_ie")
+              res["P3_build_owe_dh_ie"] = "FIXED" if (
+                  ("!owe->inited" in fn) and ("pub_buf_length != ec_group->prime_len" in fn) and ("pub_key->x == NULL" in fn)
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/security/cmm_wpa.c", "WPABuildPairMsg1")
+              res["P4_WPABuildPairMsg1"] = "FIXED" if bool(re.search(r"if\s*\(\s*!.*owe.*pmkid\s*\)", fn)) else "VULN"
+
+              fn = get_func(root, "embedded/security/owe.c", "owe_process_peer_pubkey")
+              res["P6_owe_peer_pubkey"] = "FIXED" if (
+                  ("while (peer_pub_point->y == NULL)" not in fn)
+                  and ("ecc_point_free(&peer_pub_point)" in fn)
+                  and ("peer_pub_len != ec_group->prime_len" in fn)
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/security/sae.c", "delete_saeinstance_entry")
+              res["P7_delete_saeinstance"] = "FIXED" if (
+                  ("break;" not in fn) and ("pSaeIns->valid == TRUE" in fn) and ("RTMPEqualMemory(pSaeIns->own_mac" in fn)
+              ) else "VULN"
+
+              auth = rd(root, "embedded/fsm/ap_mgmt_auth.c")
+              has_pmf = "PMF_MlmeSAQueryReq(pAd, pEntry)" in auth
+              has_twt = (
+                  bool(re.search(r"if\s*\([^;\n]*!pmf_secured[^;\n]*\)\s*\n\s*twt_resource_release_at_link_down", auth))
+                  or ("twt_resource_release_at_link_down" in auth and "UsePMFConnect" in auth.split("twt_resource_release_at_link_down")[0][-600:])
+              )
+              has_ba = bool(re.search(r"if\s*\(\s*!pmf_secured\s*\)\s*\n\s*ba_session_tear_down_all", auth))
+              res["P8a_Auth_PMF"] = "FIXED" if (has_pmf and has_twt and has_ba) else "VULN"
+
+              res["P8b_Assoc_PMF"] = "FIXED" if ("cross-BSS/band assoc ignored, trigger SA Query" in assoc) else "VULN"
+
+              fn_e = get_func(root, "embedded/security/owe.c", "process_ecdh_element")
+              fn_p = get_func(root, "embedded/security/owe.c", "owe_calculate_pmkid")
+              ok_e = ("USHORT ret = MLME_SUCCESS;" in fn_e) and ("(ext_ie_ptr->length == 0))\n\t\treturn MLME_UNSPECIFY_FAIL;" in fn_e)
+              ok_p = bool(re.search(r"os_free_mem\s*\(\s*owe->pmkid\s*\)\s*;\s*\n[ \t]*owe->pmkid\s*=\s*NULL\s*;", fn_p))
+              res["P9_process_ecdh_owe"] = "FIXED" if (ok_e and ok_p) else "VULN"
+
+              fn = get_func(root, "embedded/common/cmm_info_element.c", "parse_ht_info_ie")
+              res["R1_parse_ht_info_ie"] = "FIXED" if ("eid_ptr->Len == SIZE_ADD_HT_INFO_IE" in fn) else "VULN"
+
+              res["R2_IE_WLAN_EXT_ECDH"] = "FIXED" if (
+                  "if (eid_ptr->Len < 1)\n\t\t\t\tbreak;" in assoc
+                  and "eid_ptr->Len < 3" in assoc
+                  and "sizeof(ie_lists->ecdh_ie) - 2" in assoc
+                  and "*ext_ie_length-3" not in assoc
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/security/cmm_wpa.c", "wpa_rsne_sanity")
+              res["R3_wpa_rsne_sanity"] = "FIXED" if (("UINT32 len = 0;" in fn) and ("rsnie_len < 2" in fn)) else "VULN"
+
+              fn = get_func(root, "embedded/common/cmm_data.c", "de_fragment_data_pkt")
+              ok_4a = (
+                  "UINT HeaderRoom = 0;" in fn
+                  and "HeaderRoom > MAX_FRAME_SIZE || DataSize > (MAX_FRAME_SIZE - HeaderRoom)" in fn
+                  and "DataSize >= sizeof(SNAP_802_1H)" in fn
+                  and "PNDIS_PACKET pOldRxPacket" in fn
+                  and "RELEASE_NDIS_PACKET(pAd, pOldRxPacket, NDIS_STATUS_FAILURE);" in fn
+                  and "pRxBlk->FC = GET_OS_PKT_DATAPTR(pRetPacket) + RXWISize;" in fn
+              )
+              ok_4b = (
+                  "(pAd->FragFrame.sec_mode != pRxBlk->sec_mode)" in fn
+                  and "pAd->FragFrame.sec_on = FALSE;" in fn
+                  and "pRxBlk->wcid != pAd->FragFrame.wcid" in fn
+              )
+              res["R4a_defrag_bounds_leak"] = "FIXED" if ok_4a else "VULN"
+              res["R4b_defrag_mixed_sec"]   = "FIXED" if ok_4b else "VULN"
+
+              fn = get_func(root, "embedded/security/cmm_wpa.c", "WpaEAPOLKeyAction")
+              res["R5a_EAPOL_MIC_Report"] = "FIXED" if (
+                  "Elem->MsgLen < (ULONG)(hdr_len + LENGTH_802_1_H + LENGTH_EAPOL_H)" in fn
+                  and "Drop unauthenticated/invalid Michael MIC Failure Report" in fn
+                  and "IS_CIPHER_TKIP(pSecConfig->PairwiseCipher)" in fn
+              ) else "VULN"
+              res["R5b_EAPOL_GroupRekey"] = "FIXED" if (
+                  "Drop unauthenticated EAPOL-Key GroupRekey request" in fn
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/common/ft.c", "FT_FillFtIeInfo")
+              res["R6a_FT_FillFtIeInfo"] = "FIXED" if (
+                  ("subEidPtr->Len + 2) > RemainLen" in fn)
+                  and ("sizeof(pFtIeInfo->GtkSubIE)" in fn)
+                  and ("sizeof(pFtIeInfo->OCISubIE)" in fn)
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/common/ft.c", "FT_CalculateMIC")
+              res["R6b_FT_CalculateMIC"] = "FIXED" if (
+                  ("requiredSize" in fn) and (", 512)" not in fn)
+                  and ("ftie_len >= 20" in fn) and ("rsnie != NULL && rsnie_len != 0" in fn)
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/common/ft.c", "FT_RrbHandler")
+              res["R6c_FT_RrbHandler"] = "FIXED" if (
+                  ("Invalid FT RRB packet length" in fn)
+                  and ("offsetof(FT_RRB, Oct)" in fn)
+                  and ("offsetof(FT_ACTION, StaMac)" in fn)
+              ) else "VULN"
+
+              ft_txt = rd(root, "embedded/common/ft.c")
+              res["R6d_FT_IE_RSN_bounds"] = "FIXED" if (
+                  ("sizeof(pFtInfo->RSN_IE)" in auth) and ("sizeof(pFtInfo->RSN_IE)" in ft_txt)
+              ) else "VULN"
+
+              fn = get_func(root, "embedded/security/cmm_wpa.c", "CalculateMIC")
+              res["B1_CalculateMIC_heap"] = "FIXED" if (", 512)" not in fn) else "VULN"
+
+              fn = get_func(root, "embedded/common/cmm_data.c", "deaggregate_amsdu_announce")
+              res["B2_amsdu_wdev_null"] = "FIXED" if ("if (!wdev)" in fn or "if (wdev == NULL)" in fn) else "VULN"
+
+              stasan = rd(root, "embedded/sta/sanity.c")
+              res["B3_sta_sanity_rsnxe"] = "FIXED" if (
+                  ("ie_list->rsnxe_ie_len = 0;" in stasan) and ("if (pEid->Len < 1)\n\t\t\t\tbreak;" in stasan)
+              ) else "VULN"
+
+              return res
+
+          before_matrix = {t: audit_tree(r) for t, r in ROOTS.items()}
+
+          # ======================================================================
+          # LAYER A (7.6.7.2 ONLY): 901 Backport 7.6.7.3 IE / RSNE / FT bounds
+          # ======================================================================
+          def apply_901_transforms(root):
+              out = {}
+              # R1
+              rel = "embedded/common/cmm_info_element.c"
+              old = rd(root, rel)
+              new = must_sub_once(
+                  old,
+                  "INT parse_ht_info_ie(EID_STRUCT *eid_ptr)\n{\n\treturn eid_ptr->Len >= SIZE_ADD_HT_INFO_IE;\n}",
+                  "INT parse_ht_info_ie(EID_STRUCT *eid_ptr)\n{\n\treturn eid_ptr->Len == SIZE_ADD_HT_INFO_IE;\n}",
+                  "901/R1",
+              )
+              out[rel] = (old, new)
+
+              # R2
+              rel = "embedded/fsm/ap_mgmt_assoc.c"
+              old = rd(root, rel)
+              new = must_sub_once(
+                  old,
+                  "\t\tcase IE_WLAN_EXTENSION:\n"
+                  "\t\t{\n"
+                  "\t\t\t/*parse EXTENSION EID*/\n"
+                  "\t\t\tUCHAR *extension_id = (UCHAR *)eid_ptr + 2;\n"
+                  "\t\t\tswitch (*extension_id) {\n"
+                  "\t\t\tcase IE_EXTENSION_ID_ECDH:\n"
+                  "#if defined(CONFIG_OWE_SUPPORT) || defined(HOSTAPD_OWE_SUPPORT)\n"
+                  "\t\t\t{\n"
+                  "\t\t\t\tUCHAR *ext_ie_length = (UCHAR *)eid_ptr + 1;\n\n"
+                  "\t\t\t\tos_zero_mem(ie_lists->ecdh_ie.public_key, *ext_ie_length-3);\n"
+                  "\t\t\t\tie_lists->ecdh_ie.ext_ie_id = IE_WLAN_EXTENSION;\n"
+                  "\t\t\t\tie_lists->ecdh_ie.length = eid_ptr->Len;\n"
+                  "\t\t\t\tNdisMoveMemory(&ie_lists->ecdh_ie.ext_id_ecdh, eid_ptr->Octet, eid_ptr->Len);\n"
+                  "\t\t\t}\n",
+                  "\t\tcase IE_WLAN_EXTENSION:\n"
+                  "\t\t{\n"
+                  "\t\t\t/*parse EXTENSION EID*/\n"
+                  "\t\t\tUCHAR *extension_id = (UCHAR *)eid_ptr + 2;\n"
+                  "\t\t\tif (eid_ptr->Len < 1)\n"
+                  "\t\t\t\tbreak;\n"
+                  "\t\t\tswitch (*extension_id) {\n"
+                  "\t\t\tcase IE_EXTENSION_ID_ECDH:\n"
+                  "#if defined(CONFIG_OWE_SUPPORT) || defined(HOSTAPD_OWE_SUPPORT)\n"
+                  "\t\t\t{\n"
+                  "\t\t\t\tif ((eid_ptr->Len < 3) || (eid_ptr->Len > (sizeof(ie_lists->ecdh_ie) - 2))) {\n"
+                  "\t\t\t\t\tMTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
+                  "\t\t\t\t\t\t\"IE_WLAN_EXTENSION: invalid ECDH IE len(%d)\\n\", eid_ptr->Len);\n"
+                  "\t\t\t\t\tbreak;\n"
+                  "\t\t\t\t}\n"
+                  "\t\t\t\tos_zero_mem(&ie_lists->ecdh_ie, sizeof(ie_lists->ecdh_ie));\n"
+                  "\t\t\t\tie_lists->ecdh_ie.ext_ie_id = IE_WLAN_EXTENSION;\n"
+                  "\t\t\t\tie_lists->ecdh_ie.length = eid_ptr->Len;\n"
+                  "\t\t\t\tNdisMoveMemory(&ie_lists->ecdh_ie.ext_id_ecdh, eid_ptr->Octet, eid_ptr->Len);\n"
+                  "\t\t\t}\n",
+                  "901/R2",
+              )
+              out[rel] = (old, new)
+
+              # R3
+              rel = "embedded/security/cmm_wpa.c"
+              old = rd(root, rel)
+              s, e = find_func_span(old, "wpa_rsne_sanity")
+              fn = old[s:e]
+              fn = must_sub_once(fn, "\tUCHAR len = 0;\n", "\tUINT32 len = 0;\n", "901/R3 len")
+              fn = must_sub_once(
+                  fn,
+                  "\tif ((eid_ptr->Len + 2) != rsnie_len) {\n",
+                  "\tif ((rsnie_len < 2) || ((eid_ptr->Len + 2) != rsnie_len)) {\n",
+                  "901/R3 rsnie_len",
+              )
+              out[rel] = (old, old[:s] + fn + old[e:])
+
+              # R6a + R6b
+              rel = "embedded/common/ft.c"
+              old = rd(root, rel)
+              cur = old
+              s, e = find_func_span(cur, "FT_FillFtIeInfo")
+              fn = cur[s:e]
+              fn = must_sub_once(
+                  fn,
+                  "\twhile (RemainLen > 0) {\n\t\tsubEidPtr = (PFT_OPTION_FIELD)ptr;\n",
+                  "\tif (RemainLen < 2) {\n"
+                  "\t\tMTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_DEBUG,\n"
+                  "\t\t\t\"Invalid option ie (RemainLen = %d), ignore\\n\", RemainLen);\n"
+                  "\t\treturn TRUE;\n"
+                  "\t}\n\n"
+                  "\twhile (RemainLen >= 2) {\n"
+                  "\t\tsubEidPtr = (PFT_OPTION_FIELD)ptr;\n\n"
+                  "\t\tif (!subEidPtr->Len) {\n"
+                  "\t\t\tMTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,\n"
+                  "\t\t\t\t\"Invalid format of IE len ! (ie len = 0)\\n\");\n"
+                  "\t\t\treturn FALSE;\n"
+                  "\t\t}\n"
+                  "\t\tif ((subEidPtr->Len + 2) > RemainLen) {\n"
+                  "\t\t\tMTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_INFO,\n"
+                  "\t\t\t\t\"Malformity IE Len!\\n\");\n"
+                  "\t\t\treturn FALSE;\n"
+                  "\t\t}\n",
+                  "901/R6a loop",
+              )
+              for case_lbl, f_len, f_buf in [
+                  ("FT_GTK",      "GtkLen",   "GtkSubIE"),
+                  ("FT_IGTK_ID",  "IGtkLen",  "IGtkSubIE"),
+                  ("FT_BIGTK_ID", "BIGtkLen", "BIGtkSubIE"),
+                  ("FT_OCI_ID",   "OCILen",   "OCISubIE"),
+              ]:
+                  fn = must_sub_once(
+                      fn,
+                      f"\t\tcase {case_lbl}:\n"
+                      f"\t\t\tif (subEidPtr->Len > 0) {{\n"
+                      f"\t\t\t\tpFtIeInfo->{f_len} = subEidPtr->Len;\n"
+                      f"\t\t\t\tNdisMoveMemory(pFtIeInfo->{f_buf}, &subEidPtr->Oct[0], subEidPtr->Len);\n"
+                      f"\t\t\t}}\n",
+                      f"\t\tcase {case_lbl}:\n"
+                      f"\t\t\tif ((subEidPtr->Len > 0) && (subEidPtr->Len <= sizeof(pFtIeInfo->{f_buf}))) {{\n"
+                      f"\t\t\t\tpFtIeInfo->{f_len} = subEidPtr->Len;\n"
+                      f"\t\t\t\tNdisMoveMemory(pFtIeInfo->{f_buf}, &subEidPtr->Oct[0], subEidPtr->Len);\n"
+                      f"\t\t\t}} else {{\n"
+                      f"\t\t\t\tMTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,\n"
+                      f"\t\t\t\t\t\"Invalid {case_lbl} Length (%d)\\n\", subEidPtr->Len);\n"
+                      f"\t\t\t\treturn FALSE;\n"
+                      f"\t\t\t}}\n",
+                      f"901/R6a {case_lbl}",
+                  )
+              cur = cur[:s] + fn + cur[e:]
+
+              s, e = find_func_span(cur, "FT_CalculateMIC")
+              fn = cur[s:e]
+              fn = must_sub_once(fn, "\tUINT\tmlen = AES_KEY128_LENGTH;\n", "\tUINT\tmlen = AES_KEY128_LENGTH;\n\tULONG\trequiredSize;\n", "901/R6b decl")
+              fn = must_sub_once(
+                  fn,
+                  "\t/* allocate memory for MIC calculation */\n\tos_alloc_mem(NULL, (PUCHAR *)&OutBuffer, 512);\n",
+                  "\t/* allocate memory for MIC calculation */\n"
+                  "\trequiredSize = MAC_ADDR_LEN * 2 + 1 +\n"
+                  "\t\t(rsnie ? rsnie_len : 0) +\n"
+                  "\t\t(mdie ? mdie_len : 0) +\n"
+                  "\t\t(ftie ? ftie_len : 0) +\n"
+                  "\t\t(ric ? ric_len : 0) +\n"
+                  "\t\t(rsnxe ? rsnxe_len : 0);\n"
+                  "\tos_alloc_mem(NULL, (PUCHAR *)&OutBuffer, requiredSize);\n",
+                  "901/R6b alloc",
+              )
+              fn = must_sub_once(fn, "\tif (rsnie_len != 0) {\n", "\tif (rsnie != NULL && rsnie_len != 0) {\n", "901/R6b rsnie")
+              fn = must_sub_once(fn, "\tif (mdie_len != 0) {\n",  "\tif (mdie != NULL && mdie_len != 0) {\n",   "901/R6b mdie")
+              fn = must_sub_once(
+                  fn,
+                  "\t\t/* The MIC field of the FTIE set to 0 */\n\t\tNdisZeroMemory(ftie + 4, 16);\n",
+                  "\t\t/* The MIC field of the FTIE set to 0 */\n\t\tif (ftie_len >= 20)\n\t\t\tNdisZeroMemory(ftie + 4, 16);\n",
+                  "901/R6b ftie_len",
+              )
+              cur = cur[:s] + fn + cur[e:]
+              out[rel] = (old, cur)
+              return out
+
+          def gen_901_layer_a_7672(root):
+              t = apply_901_transforms(root)
+              return "".join(make_unified_diff(rel, o, n) for rel, (o, n) in t.items())
+
+          # ======================================================================
+          # LAYER B1: 902 cmm_wpa.c :: P1 / P1b / P4 / R5a / R5b / B1
+          # ======================================================================
+          def gen_902_wpa_eapol(root, is_chasey_7673=False, apply_901_pre=False):
+              rel = "embedded/security/cmm_wpa.c"
+              old = apply_901_transforms(root)[rel][1] if apply_901_pre else rd(root, rel)
+              cur = old
+
+              # P1b: WPACheckUcast
+              s, e = find_func_span(cur, "WPACheckUcast")
+              fn = cur[s:e]
+              fn = must_regex_sub_once(
+                  fn,
+                  r"(Count\s*=\s*cpu2le16\s*\(\s*Count\s*\)\s*;\s*\n)",
+                  r"\1\tif (Count != 1)\n\t\treturn FALSE;\n\n\tpSecConfigEntry->PairwiseCipher = 0;\n",
+                  "902/P1b Count!=1",
+              )
+              fn = must_regex_sub_once(fn, r"\n[ \t]*Count--;[ \t]*\n", "\n", "902/P1b drop Count--")
+              fn = must_regex_sub_once(
+                  fn,
+                  r"(?:if\s*\(\s*\(pSecConfigSelf->PairwiseCipher\s*&\s*pSecConfigEntry->PairwiseCipher\)\s*>\s*0\s*\)\s*\n[ \t]*return\s+TRUE;\s*\n[ \t]*else\s*\n[ \t]*return\s+FALSE;|"
+                  r"if\s*\(\s*\(pSecConfigSelf->PairwiseCipher\s*&\s*pSecConfigEntry->PairwiseCipher\)\s*==\s*0\s*\)\s*\n?[ \t]*return\s+FALSE;\s*\n[ \t]*return\s+TRUE;)",
+                  "if ((pSecConfigSelf->PairwiseCipher & pSecConfigEntry->PairwiseCipher) == 0) {\n"
+                  "\t\tpSecConfigEntry->PairwiseCipher = 0;\n"
+                  "\t\treturn FALSE;\n"
+                  "\t}\n\n"
+                  "\tpSecConfigEntry->PairwiseCipher &= pSecConfigSelf->PairwiseCipher;\n"
+                  "\treturn TRUE;",
+                  "902/P1b mask",
+              )
+              cur = cur[:s] + fn + cur[e:]
+
+              # P1: WPACheckAKM
+              s, e = find_func_span(cur, "WPACheckAKM")
+              fn = cur[s:e]
+              fn = must_regex_sub_once(
+                  fn,
+                  r"([ \t]*UINT32\s+self_akmmap\s*=[^;]+;\s*\n)",
+                  r"\1\tUINT32 req_akm = 0;\n",
+                  "902/P1 req_akm",
+              )
+              fn = must_regex_sub_once(
+                  fn,
+                  r"(Count\s*=\s*cpu2le16\s*\(\s*Count\s*\)\s*;\s*\n)",
+                  r"\1\tif (Count != 1)\n\t\treturn FALSE;\n\n\tpSecConfigEntry->AKMMap = 0;\n",
+                  "902/P1 Count!=1",
+              )
+              lines = fn.splitlines(keepends=True)
+              out_lines = []
+              in_loop = False
+              branch_tagged = False
+              tag_count = 0
+              for line in lines:
+                  if re.search(r"\bfor\s*\(\s*i\s*=\s*0\s*;\s*i\s*<\s*Count", line):
+                      in_loop = True
+                  if in_loop and re.search(r"if\s*\(\s*RTMPEqualMemory\b", line):
+                      branch_tagged = False
+                  out_lines.append(line)
+                  if in_loop and not branch_tagged:
+                      m_set = re.search(r"^([ \t]*)(SET_AKM_[A-Z0-9_]+)\(\s*pSecConfigEntry->AKMMap\s*\)\s*;", line)
+                      if m_set:
+                          out_lines.append(f"{m_set.group(1)}{m_set.group(2)}(req_akm);\n")
+                          branch_tagged = True
+                          tag_count += 1
+              if tag_count < 6:
+                  raise RuntimeError(f"902/P1 tagged too few AKM branches: {tag_count}")
+              fn = "".join(out_lines)
+              fn = must_regex_sub_once(
+                  fn,
+                  r"if\s*\(\s*\(self_akmmap\s*&\s*pSecConfigEntry->AKMMap\)\s*>\s*0\s*\)\s*\n[ \t]*return\s+TRUE;\s*\n[ \t]*else\s*\n[ \t]*return\s+FALSE;",
+                  "if ((req_akm != 0) && ((self_akmmap & req_akm) != 0)) {\n"
+                  "\t\tpSecConfigEntry->AKMMap &= self_akmmap;\n"
+                  "\t\tif (pSecConfigEntry->AKMMap != 0)\n"
+                  "\t\t\treturn TRUE;\n"
+                  "\t}\n\n"
+                  "\tpSecConfigEntry->AKMMap = 0;\n"
+                  "\treturn FALSE;",
+                  "902/P1 final",
+              )
+              cur = cur[:s] + fn + cur[e:]
+
+              # B1: CalculateMIC heap overflow fix
+              if not is_chasey_7673:
+                  c73_wpa = rd(ROOTS["chasey_7673"], rel)
+                  s_c, e_c = find_func_span(c73_wpa, "CalculateMIC")
+                  s_t, e_t = find_func_span(cur, "CalculateMIC")
+                  fn_t, fn_c = cur[s_t:e_t], c73_wpa[s_c:e_c]
+                  sig_t = re.sub(r"\s+", " ", fn_t[:fn_t.index("{")].strip())
+                  sig_c = re.sub(r"\s+", " ", fn_c[:fn_c.index("{")].strip())
+                  if sig_t != sig_c:
+                      raise RuntimeError(f"902/B1 CalculateMIC signature mismatch:\n  {sig_t}\n  {sig_c}")
+                  cur = cur[:s_t] + fn_c + cur[e_t:]
+
+              # P4: WPABuildPairMsg1 owe->pmkid NULL guard
+              s, e = find_func_span(cur, "WPABuildPairMsg1")
+              fn = cur[s:e]
+              is_void = bool(re.search(r"\bVOID\b", fn[:fn.index("{")]))
+              ret_stmt = "return;" if is_void else "return FALSE;"
+              fn = must_regex_sub_once(
+                  fn,
+                  r"([ \t]*)(NdisMoveMemory\s*\([^;]*?\b((?:[\w>-]+(?:\.|->))?owe(?:\.|->)pmkid)\b[^;]*;\s*\n)",
+                  lambda m: (
+                      f"{m.group(1)}if (!{m.group(3)}) {{\n"
+                      f"{m.group(1)}\tMTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,\n"
+                      f"{m.group(1)}\t\t\"OWE pmkid is NULL, abort PairMsg1\\n\");\n"
+                      f"{m.group(1)}\t{ret_stmt}\n"
+                      f"{m.group(1)}}}\n"
+                      f"{m.group(1)}{m.group(2)}"
+                  ),
+                  "902/P4 owe pmkid NULL",
+              )
+              cur = cur[:s] + fn + cur[e:]
+
+              # R5: Inspect exact CalculateMIC signature in cmm_wpa.c before emitting helper
+              s_m, e_m = find_func_span(cur, "CalculateMIC")
+              calc_hdr = cur[s_m:cur.index("{", s_m)]
+              p_list = [p.strip() for p in calc_hdr[calc_hdr.index("(") + 1:calc_hdr.rindex(")")].split(",") if p.strip()]
+              print(f"[INFO] CalculateMIC verified signature ({len(p_list)} params): {p_list}")
+              if len(p_list) == 4:
+                  mic_call = "\tCalculateMIC(eff_ver, pSecConfig->PTK, pTmpEapol, calc_mic);\n"
+              elif len(p_list) == 5 and any("pAd" in p or "ADAPTER" in p for p in p_list):
+                  mic_call = "\tCalculateMIC(pAd, eff_ver, pSecConfig->PTK, pTmpEapol, calc_mic);\n"
+              elif len(p_list) == 5 and any("AKM" in p.upper() or "akm" in p or "key_deri" in p for p in p_list):
+                  mic_call = "\tCalculateMIC(eff_ver, pSecConfig->PTK, pTmpEapol, calc_mic, pSecConfig->AKMMap);\n"
+              elif len(p_list) == 5 and any("len" in p.lower() for p in p_list):
+                  mic_call = "\tCalculateMIC(eff_ver, pSecConfig->PTK, pTmpEapol, calc_mic, mic_len);\n"
+              else:
+                  raise RuntimeError(f"902/R5 Unhandled CalculateMIC signature: {p_list}")
+
+              s, e = find_func_span(cur, "WpaEAPOLKeyAction")
+              fn = cur[s:e]
+              fn = must_sub_once(
+                  fn,
+                  "\tpEapol_packet = (PEAPOL_PACKET)&Elem->Msg[hdr_len + LENGTH_802_1_H];\n"
+                  "\teapol_len = CONV_ARRARY_TO_UINT16(pEapol_packet->Body_Len) + LENGTH_EAPOL_H;\n",
+                  "\tif (Elem->MsgLen < (ULONG)(hdr_len + LENGTH_802_1_H + LENGTH_EAPOL_H)) {\n"
+                  "\t\tMTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
+                  "\t\t\t\"EAPoL packet too short (%lu) from \"MACSTR\"\\n\", Elem->MsgLen, MAC2STR(pHeader->Addr2));\n"
+                  "\t\treturn;\n"
+                  "\t}\n\n"
+                  "\tpEapol_packet = (PEAPOL_PACKET)&Elem->Msg[hdr_len + LENGTH_802_1_H];\n"
+                  "\teapol_len = CONV_ARRARY_TO_UINT16(pEapol_packet->Body_Len) + LENGTH_EAPOL_H;\n",
+                  "902/R5 MsgLen underflow",
+              )
+              fn = must_sub_once(
+                  fn,
+                  "\t\t\tif ((peerKeyInfo.KeyMic == 1) && (peerKeyInfo.Request == 1)\n"
+                  "\t\t\t\t&& (peerKeyInfo.Error == 1)) {\n"
+                  "\t\t\t\t/* The Supplicant uses a single Michael MIC Failure Report frame */\n"
+                  "\t\t\t\t/* to report a MIC failure event to the Authenticator. */\n"
+                  "\t\t\t\t/* A Michael MIC Failure Report is an EAPOL-Key frame with */\n"
+                  "\t\t\t\t/* the following Key Information field bits set to 1: */\n"
+                  "\t\t\t\t/* MIC bit, Error bit, Request bit, Secure bit.*/\n"
+                  "\t\t\t\tMTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR, \"Received an Michael MIC Failure Report, active countermeasure\\n\");\n"
+                  "\t\t\t\tRTMP_HANDLE_COUNTER_MEASURE(pAd, pEntry);\n"
+                  "\t\t\t} else\n",
+                  "\t\t\tif ((peerKeyInfo.KeyMic == 1) && (peerKeyInfo.Request == 1)\n"
+                  "\t\t\t\t&& (peerKeyInfo.Error == 1)) {\n"
+                  "\t\t\t\t/* A Michael MIC Failure Report requires Secure=1, active TKIP session, and valid MIC. */\n"
+                  "\t\t\t\tif ((peerKeyInfo.Secure != 1) ||\n"
+                  "\t\t\t\t\t(pHandshake4Way->WpaState != AS_PTKINITDONE) ||\n"
+                  "\t\t\t\t\t(tr_entry->PortSecured != WPA_802_1X_PORT_SECURED) ||\n"
+                  "\t\t\t\t\t!(IS_CIPHER_TKIP(pSecConfig->PairwiseCipher) || IS_CIPHER_TKIP(pSecConfig->GroupCipher)) ||\n"
+                  "\t\t\t\t\t!wpa_verify_eapol_key_req_mic(pAd, pSecConfig, pEapol_packet, eapol_len, peerKeyInfo.KeyDescVer)) {\n"
+                  "\t\t\t\t\tMTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_WARN,\n"
+                  "\t\t\t\t\t\t\"Drop unauthenticated/invalid Michael MIC Failure Report from \"MACSTR\"\\n\",\n"
+                  "\t\t\t\t\t\tMAC2STR(pHeader->Addr2));\n"
+                  "\t\t\t\t\treturn;\n"
+                  "\t\t\t\t}\n"
+                  "\t\t\t\tMTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR, \"Received an Michael MIC Failure Report, active countermeasure\\n\");\n"
+                  "\t\t\t\tRTMP_HANDLE_COUNTER_MEASURE(pAd, pEntry);\n"
+                  "\t\t\t} else\n",
+                  "902/R5a Michael MIC report",
+              )
+              fn = must_sub_once(
+                  fn,
+                  "\t\t\t} else if ((peerKeyInfo.Request == 1) && (peerKeyInfo.Secure == 1 && peerKeyInfo.KeyType == GROUPKEY)\n"
+                  "\t\t\t\t&& (peerKeyInfo.KeyMic == 1)) {\n"
+                  "\t\t\t\t\tWPAGroupRekey(pAd, pEntry);\n"
+                  "\t\t\t}\n",
+                  "\t\t\t} else if ((peerKeyInfo.Request == 1) && (peerKeyInfo.Error == 0)\n"
+                  "\t\t\t\t&& (peerKeyInfo.Secure == 1 && peerKeyInfo.KeyType == GROUPKEY)\n"
+                  "\t\t\t\t&& (peerKeyInfo.KeyMic == 1)) {\n"
+                  "\t\t\t\tif ((pHandshake4Way->WpaState != AS_PTKINITDONE) ||\n"
+                  "\t\t\t\t\t(tr_entry->PortSecured != WPA_802_1X_PORT_SECURED) ||\n"
+                  "\t\t\t\t\t!wpa_verify_eapol_key_req_mic(pAd, pSecConfig, pEapol_packet, eapol_len, peerKeyInfo.KeyDescVer)) {\n"
+                  "\t\t\t\t\tMTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_WARN,\n"
+                  "\t\t\t\t\t\t\"Drop unauthenticated EAPOL-Key GroupRekey request from \"MACSTR\"\\n\",\n"
+                  "\t\t\t\t\t\tMAC2STR(pHeader->Addr2));\n"
+                  "\t\t\t\t\treturn;\n"
+                  "\t\t\t\t}\n"
+                  "\t\t\t\tWPAGroupRekey(pAd, pEntry);\n"
+                  "\t\t\t}\n",
+                  "902/R5b GroupRekey",
+              )
+
+              helper_fn = (
+                  "static BOOLEAN wpa_verify_eapol_key_req_mic(\n"
+                  "\tIN PRTMP_ADAPTER pAd,\n"
+                  "\tIN struct _SECURITY_CONFIG *pSecConfig,\n"
+                  "\tIN PEAPOL_PACKET pEapol,\n"
+                  "\tIN UINT eapol_len,\n"
+                  "\tIN UCHAR key_desc_ver)\n"
+                  "{\n"
+                  "\tUCHAR *tmp_buf = NULL;\n"
+                  "\tPEAPOL_PACKET pTmpEapol;\n"
+                  "\tUCHAR calc_mic[SHA384_DIGEST_SIZE];\n"
+                  "\tUCHAR eff_ver = key_desc_ver;\n"
+                  "\tUCHAR diff = 0;\n"
+                  "\tUINT8 mic_len = LEN_KEY_DESC_MIC;\n"
+                  "\tUINT8 i;\n\n"
+                  "\tif (!pSecConfig || !pEapol)\n"
+                  "\t\treturn FALSE;\n\n"
+                  "\tif (IS_AKM_SHA384(pSecConfig->AKMMap))\n"
+                  "\t\tmic_len = LEN_KEY_DESC_MIC_SHA384;\n\n"
+                  "\tif ((eff_ver == KEY_DESC_NOT_DEFINED) && (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256))\n"
+                  "\t\teff_ver = KEY_DESC_EXT;\n\n"
+                  "\tif (eapol_len < (offsetof(EAPOL_PACKET, KeyDesc.KeyMic) + mic_len))\n"
+                  "\t\treturn FALSE;\n\n"
+                  "\tos_alloc_mem(pAd, &tmp_buf, eapol_len);\n"
+                  "\tif (!tmp_buf)\n"
+                  "\t\treturn FALSE;\n\n"
+                  "\tNdisMoveMemory(tmp_buf, pEapol, eapol_len);\n"
+                  "\tpTmpEapol = (PEAPOL_PACKET)tmp_buf;\n"
+                  "\tNdisZeroMemory(pTmpEapol->KeyDesc.KeyMic, mic_len);\n"
+                  "\tNdisZeroMemory(calc_mic, sizeof(calc_mic));\n"
+                  + mic_call +
+                  "\n\tfor (i = 0; i < mic_len; i++)\n"
+                  "\t\tdiff |= (pEapol->KeyDesc.KeyMic[i] ^ calc_mic[i]);\n\n"
+                  "\tos_free_mem(tmp_buf);\n"
+                  "\treturn (diff == 0) ? TRUE : FALSE;\n"
+                  "}\n\n"
+              )
+              cur = cur[:s] + helper_fn + fn + cur[e:]
+              return make_unified_diff(rel, old, cur)
+
+          # ======================================================================
+          # LAYER B2: 903 owe.c & sae.c :: P3 / P6 / P7 / P9
+          # ======================================================================
+          def gen_903_owe_sae(root, is_chasey_7673=False):
+              diffs = []
+              rel = "embedded/security/owe.c"
+              old = rd(root, rel)
+              cur = old
+
+              # P6: owe_process_peer_pubkey
+              s, e = find_func_span(cur, "owe_process_peer_pubkey")
+              fn = cur[s:e]
+              if "peer_pub_len != ec_group->prime_len" not in fn:
+                  fn = must_regex_sub_once(
+                      fn,
+                      r"(ec_group_bi\s*=\s*\(EC_GROUP_INFO_BI\s*\*\)\s*owe->group_info_bi;\s*\n)",
+                      r"\1\tif (!ec_group || !ec_group_bi || !peer_pub || (peer_pub_len != ec_group->prime_len))\n\t\treturn 0;\n",
+                      "903/P6 prime_len check",
+                  )
+              if "while (peer_pub_point->y == NULL)" in fn:
+                  fn = must_regex_sub_once(
+                      fn,
+                      r"([ \t]*)while\s*\(\s*peer_pub_point->y\s*==\s*NULL\s*\)\s*\n[ \t]*ecc_point_find_by_x\s*\([^;]+;\s*\n",
+                      lambda m: (
+                          f"{m.group(1)}if (!ecc_point_find_by_x(ec_group_bi, peer_pub_point->x, &peer_pub_point->y, TRUE) ||\n"
+                          f"{m.group(1)}\t(peer_pub_point->y == NULL)) {{\n"
+                          f"{m.group(1)}\tMTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,\n"
+                          f"{m.group(1)}\t\t\"%s: invalid peer OWE public key point\\n\", __func__);\n"
+                          f"{m.group(1)}\tecc_point_free(&peer_pub_point);\n"
+                          f"{m.group(1)}\treturn 0;\n"
+                          f"{m.group(1)}}}\n"
+                      ),
+                      "903/P6 replace while loop",
+                  )
+              elif "ecc_point_free(&peer_pub_point)" not in fn:
+                  fn = must_regex_sub_once(
+                      fn,
+                      r"([ \t]*)(if\s*\(\s*!ecc_point_find_by_x[^\{]+\{[^\}]*?)return\s+0\s*;",
+                      lambda m: f"{m.group(1)}{m.group(2)}ecc_point_free(&peer_pub_point);\n{m.group(1)}\treturn 0;",
+                      "903/P6 free on err",
+                      flags=re.S,
+                  )
+              cur = cur[:s] + fn + cur[e:]
+
+              # P3: build_owe_dh_ie
+              s, e = find_func_span(cur, "build_owe_dh_ie")
+              fn = cur[s:e]
+              if "!owe->inited" not in fn:
+                  fn = must_regex_sub_once(
+                      fn,
+                      r"([ \t]*OWE_INFO\s*\*owe\s*=\s*&pentry->SecConfig\.owe;\s*\n)",
+                      r"\1\tif (!owe->inited || !owe->group_info || !owe->group_info_bi) {\n"
+                      r"\t\tMTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,\n"
+                      r"\t\t\t\"%s: OWE not initialized\\n\", __func__);\n"
+                      r"\t\treturn 0;\n"
+                      r"\t}\n",
+                      "903/P3 owe->inited",
+                  )
+              if "pub_key->x == NULL" not in fn:
+                  fn = must_regex_sub_once(
+                      fn,
+                      r"if\s*\(\s*pub_key\s*==\s*NULL\s*\)",
+                      "if (pub_key == NULL || pub_key->x == NULL)",
+                      "903/P3 pub_key->x",
+                  )
+              if "pub_buf_length != ec_group->prime_len" not in fn:
+                  fn = must_regex_sub_once(
+                      fn,
+                      r"([ \t]*SAE_BN_BI2BIN_WITH_PAD\s*\([^;]+&pub_buf_length,\s*ec_group->prime_len\s*\)\s*;\s*\n)",
+                      r"\1\tif (pub_buf_length != ec_group->prime_len) {\n"
+                      r"\t\tMTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,\n"
+                      r"\t\t\t\"%s: invalid OWE pub_buf_length(%u != %u)\\n\", __func__, pub_buf_length, ec_group->prime_len);\n"
+                      r"\t\treturn 0;\n"
+                      r"\t}\n",
+                      "903/P3 pub_buf_length",
+                  )
+              cur = cur[:s] + fn + cur[e:]
+
+              # P9: process_ecdh_element & owe_calculate_pmkid
+              s, e = find_func_span(cur, "process_ecdh_element")
+              fn = cur[s:e]
+              fn = must_sub_once(fn, "\tBOOLEAN ret = MLME_SUCCESS;\n", "\tUSHORT ret = MLME_SUCCESS;\n", "903/P9 USHORT ret")
+              fn = must_sub_once(
+                  fn,
+                  "\tif ((ext_ie_ptr->ext_ie_id == 0) && (ext_ie_ptr->length == 0))\n\t\treturn MLME_SUCCESS;\n",
+                  "\tif ((ext_ie_ptr->ext_ie_id == 0) && (ext_ie_ptr->length == 0))\n\t\treturn MLME_UNSPECIFY_FAIL;\n",
+                  "903/P9 empty ecdh reject",
+              )
+              cur = cur[:s] + fn + cur[e:]
+
+              s, e = find_func_span(cur, "owe_calculate_pmkid")
+              fn = cur[s:e]
+              if "owe->pmkid = NULL;" not in fn:
+                  fn = must_regex_sub_once(
+                      fn,
+                      r"([ \t]*)(os_free_mem\s*\(\s*owe->pmkid\s*\)\s*;\s*\n)",
+                      r"\1\2\1owe->pmkid = NULL;\n",
+                      "903/P9 owe->pmkid = NULL",
+                  )
+              cur = cur[:s] + fn + cur[e:]
+              diffs.append(make_unified_diff(rel, old, cur))
+
+              # P7: sae.c delete_saeinstance_entry
+              rel = "embedded/security/sae.c"
+              old = rd(root, rel)
+              cur = old
+              s, e = find_func_span(cur, "delete_saeinstance_entry")
+              fn = cur[s:e]
+              if not is_chasey_7673:
+                  fn = must_regex_sub_once(fn, r"\n[ \t]*break;[ \t]*\n", "\n", "903/P7 remove break")
+              else:
+                  if "pSaeIns->valid == TRUE" not in fn or "RTMPEqualMemory(pSaeIns->own_mac" not in fn:
+                      fn = must_regex_sub_once(
+                          fn,
+                          r"if\s*\(\s*RTMPEqualMemory\s*\(\s*pSaeIns->peer_mac\s*,\s*peer_mac\s*,\s*MAC_ADDR_LEN\s*\)\s*\)",
+                          "if ((pSaeIns->valid == TRUE) &&\n"
+                          "\t\t\tRTMPEqualMemory(pSaeIns->own_mac, own_mac, MAC_ADDR_LEN) &&\n"
+                          "\t\t\tRTMPEqualMemory(pSaeIns->peer_mac, peer_mac, MAC_ADDR_LEN))",
+                          "903/P7 restore chasey valid+own_mac",
+                      )
+              cur = cur[:s] + fn + cur[e:]
+              diffs.append(make_unified_diff(rel, old, cur))
+              return "".join(d for d in diffs if d)
+
+          # ======================================================================
+          # LAYER B3: 904 ap_mgmt_assoc.c & ap_mgmt_auth.c :: P2/P5, P8a/b, R6d
+          # ======================================================================
+          def gen_904_assoc_auth_pmf(root, is_7672=False, is_chasey_7673=False):
+              diffs = []
+              rel = "embedded/fsm/ap_mgmt_assoc.c"
+              old = apply_901_transforms(root)[rel][1] if is_7672 else rd(root, rel)
+              cur = old
+
+              if not is_7672:
+                  cur = must_sub_once(
+                      cur,
+                      "\t\tcase IE_WLAN_EXTENSION:\n"
+                      "\t\t{\n"
+                      "\t\t\t/*parse EXTENSION EID*/\n"
+                      "\t\t\tUCHAR *extension_id = (UCHAR *)eid_ptr + 2;\n"
+                      "\t\t\tswitch (*extension_id) {\n"
+                      "\t\t\tcase IE_EXTENSION_ID_ECDH:\n"
+                      "#if defined(CONFIG_OWE_SUPPORT) || defined(HOSTAPD_OWE_SUPPORT)\n"
+                      "\t\t\t{\n"
+                      "\t\t\t\tif (eid_ptr->Len > (sizeof(ie_lists->ecdh_ie) - 2)) {\n",
+                      "\t\tcase IE_WLAN_EXTENSION:\n"
+                      "\t\t{\n"
+                      "\t\t\t/*parse EXTENSION EID*/\n"
+                      "\t\t\tUCHAR *extension_id = (UCHAR *)eid_ptr + 2;\n"
+                      "\t\t\tif (eid_ptr->Len < 1)\n"
+                      "\t\t\t\tbreak;\n"
+                      "\t\t\tswitch (*extension_id) {\n"
+                      "\t\t\tcase IE_EXTENSION_ID_ECDH:\n"
+                      "#if defined(CONFIG_OWE_SUPPORT) || defined(HOSTAPD_OWE_SUPPORT)\n"
+                      "\t\t\t{\n"
+                      "\t\t\t\tif ((eid_ptr->Len < 3) || (eid_ptr->Len > (sizeof(ie_lists->ecdh_ie) - 2))) {\n",
+                      "904/R2-7673 Len<1 & Len<3",
+                  )
+
+              # P8b: Cross-BSS / Cross-Band AssocReq PMF SA Query guard
+              cur = must_sub_once(
+                  cur,
+                  "\t\tif ((WdevBandIdx != ChBandIdx)\n"
+                  "\t\t\t|| (!RTMPEqualMemory(ie_list->Addr1, pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN))) {\n"
+                  "\t\t\tMTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN,\n"
+                  "\t\t\t\t\"wcid%d exist in Band%d but Recv assoc from Band%d => Del entry\\n\",\n"
+                  "\t\t\t\tpEntry->wcid, WdevBandIdx, ChBandIdx);\n"
+                  "\t\t\tMacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);\n"
+                  "\t\t\tpEntry = NULL;\n"
+                  "\t\t}\n",
+                  "\t\tif ((WdevBandIdx != ChBandIdx)\n"
+                  "\t\t\t|| (!RTMPEqualMemory(ie_list->Addr1, pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN))) {\n"
+                  "#ifdef DOT11W_PMF_SUPPORT\n"
+                  "\t\t\tif (IS_ENTRY_CLIENT(pEntry) &&\n"
+                  "\t\t\t\t(pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&\n"
+                  "\t\t\t\t(pAd->tr_ctl.tr_entry[pEntry->wcid].PortSecured == WPA_802_1X_PORT_SECURED)) {\n"
+                  "\t\t\t\tMTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_WARN,\n"
+                  "\t\t\t\t\t\"PMF STA wcid%d cross-BSS/band assoc ignored, trigger SA Query\\n\", pEntry->wcid);\n"
+                  "\t\t\t\tPMF_MlmeSAQueryReq(pAd, pEntry);\n"
+                  "\t\t\t\tgoto LabelOK;\n"
+                  "\t\t\t}\n"
+                  "#endif /* DOT11W_PMF_SUPPORT */\n"
+                  "\t\t\tMTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN,\n"
+                  "\t\t\t\t\"wcid%d exist in Band%d but Recv assoc from Band%d => Del entry\\n\",\n"
+                  "\t\t\t\tpEntry->wcid, WdevBandIdx, ChBandIdx);\n"
+                  "\t\t\tMacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);\n"
+                  "\t\t\tpEntry = NULL;\n"
+                  "\t\t}\n",
+                  "904/P8b assoc cross-BSS PMF",
+              )
+
+              # P2/P5: Defense-in-depth PMK copy guard
+              cur = must_sub_once(
+                  cur,
+                  "\t\t\t\t\tif (!IS_AKM_WPA3PSK(pEntry->SecConfig.AKMMap) &&\n"
+                  "#ifdef DPP_SUPPORT\n"
+                  "\t\t\t\t\t\t!(IS_AKM_DPP(pEntry->SecConfig.AKMMap)) &&\n"
+                  "#endif /* DPP_SUPPORT */\n"
+                  "\t\t\t\t\t    !(IS_AKM_OWE(pEntry->SecConfig.AKMMap)))\n"
+                  "\t\t\t\t\t\tos_move_mem(&pEntry->SecConfig.PMK, &wdev->SecConfig.PMK, LEN_PMK);\n",
+                  "\t\t\t\t\tif (!(IS_AKM_WPA3PSK(wdev->SecConfig.AKMMap) && IS_AKM_WPA3PSK(pEntry->SecConfig.AKMMap)) &&\n"
+                  "#ifdef DPP_SUPPORT\n"
+                  "\t\t\t\t\t\t!(IS_AKM_DPP(wdev->SecConfig.AKMMap) && IS_AKM_DPP(pEntry->SecConfig.AKMMap)) &&\n"
+                  "#endif /* DPP_SUPPORT */\n"
+                  "\t\t\t\t\t    !(IS_AKM_OWE(wdev->SecConfig.AKMMap) && IS_AKM_OWE(pEntry->SecConfig.AKMMap)))\n"
+                  "\t\t\t\t\t\tos_move_mem(&pEntry->SecConfig.PMK, &wdev->SecConfig.PMK, LEN_PMK);\n",
+                  "904/P2-P5 PMK guard",
+              )
+              diffs.append(make_unified_diff(rel, old, cur))
+
+              # ap_mgmt_auth.c
+              rel = "embedded/fsm/ap_mgmt_auth.c"
+              old = rd(root, rel)
+              cur = old
+
+              if "sizeof(pFtInfo->RSN_IE)" not in cur:
+                  cur = must_sub_once(
+                      cur,
+                      "\t\t\tcase IE_RSN:\n"
+                      "\t\t\t\tif (parse_rsn_ie(eid_ptr)) {\n"
+                      "\t\t\t\t\tif (NdisEqualMemory(&eid_ptr->Octet[2], WPA2_OUI, sizeof(WPA2_OUI))) {\n"
+                      "\t\t\t\t\t\tNdisMoveMemory(pFtInfo->RSN_IE, eid_ptr, eid_ptr->Len + 2);\n"
+                      "\t\t\t\t\t\tpFtInfo->RSNIE_Len = eid_ptr->Len + 2;\n"
+                      "\t\t\t\t\t}\n",
+                      "\t\t\tcase IE_RSN:\n"
+                      "\t\t\t\tif (parse_rsn_ie(eid_ptr) && ((eid_ptr->Len + 2) <= sizeof(pFtInfo->RSN_IE))) {\n"
+                      "\t\t\t\t\tif (NdisEqualMemory(&eid_ptr->Octet[2], WPA2_OUI, sizeof(WPA2_OUI))) {\n"
+                      "\t\t\t\t\t\tNdisMoveMemory(pFtInfo->RSN_IE, eid_ptr, eid_ptr->Len + 2);\n"
+                      "\t\t\t\t\t\tpFtInfo->RSNIE_Len = eid_ptr->Len + 2;\n"
+                      "\t\t\t\t\t}\n",
+                      "904/R6d auth IE_RSN",
+                  )
+
+              twt_raw = (
+                  "\tpEntry = MacTableLookup(pAd, pAuth_info->addr2);\n\n"
+                  "#ifdef DOT11_HE_AX\n"
+                  "#ifdef WIFI_TWT_SUPPORT\n"
+                  "\t/* Check and remove TWT agrt to FW for unexpectedly leaved STA before. */\n"
+                  "\tif (pEntry)\n"
+                  "\t\ttwt_resource_release_at_link_down(pAd, pEntry->wcid);\n"
+                  "#endif /* WIFI_TWT_SUPPORT */\n"
+                  "#endif /* DOT11_HE_AX */\n"
+              )
+              if twt_raw in cur:
+                  cur = must_sub_once(
+                      cur,
+                      twt_raw,
+                      "\tpEntry = MacTableLookup(pAd, pAuth_info->addr2);\n"
+                      "\t{\n"
+                      "\t\tBOOLEAN pmf_secured = FALSE;\n"
+                      "#ifdef DOT11W_PMF_SUPPORT\n"
+                      "\t\tif (pEntry && IS_ENTRY_CLIENT(pEntry) &&\n"
+                      "\t\t\t(pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&\n"
+                      "\t\t\t(pAd->tr_ctl.tr_entry[pEntry->wcid].PortSecured == WPA_802_1X_PORT_SECURED))\n"
+                      "\t\t\tpmf_secured = TRUE;\n"
+                      "#endif /* DOT11W_PMF_SUPPORT */\n"
+                      "#ifdef DOT11_HE_AX\n"
+                      "#ifdef WIFI_TWT_SUPPORT\n"
+                      "\t\t/* Check and remove TWT agrt to FW for unexpectedly leaved STA before. */\n"
+                      "\t\tif (pEntry && !pmf_secured)\n"
+                      "\t\t\ttwt_resource_release_at_link_down(pAd, pEntry->wcid);\n"
+                      "#endif /* WIFI_TWT_SUPPORT */\n"
+                      "#endif /* DOT11_HE_AX */\n"
+                      "\t}\n",
+                      "904/P8a auth TWT PMF guard",
+                  )
+
+              if not is_chasey_7673:
+                  cur = must_sub_once(
+                      cur,
+                      "\t\tif (WdevBandIdx != ChBandIdx) {\n"
+                      "\t\t\tMTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN,\n"
+                      "\t\t\t\t\"wcid%d exist in Band%d but Recv Auth from Band%d => Del entry\\n\",\n"
+                      "\t\t\t\tpEntry->wcid, WdevBandIdx, ChBandIdx);\n"
+                      "\t\t\tMacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);\n"
+                      "\t\t\tpEntry = NULL;\n"
+                      "\t\t} else if (!RTMPEqualMemory(pAuth_info->addr1, pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN)) {\n"
+                      "\t\t\tMacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);\n"
+                      "\t\t\tpEntry = NULL;\n"
+                      "\t\t\tMTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN, \"AUTH - Bssid does not match\\n\");\n"
+                      "\t\t} else {\n"
+                      "\t\t\tba_session_tear_down_all(pAd, pEntry->wcid, FALSE);\n"
+                      "\t\t}\n",
+                      "\t\t{\n"
+                      "\t\t\tBOOLEAN pmf_secured = FALSE;\n"
+                      "#ifdef DOT11W_PMF_SUPPORT\n"
+                      "\t\t\tif (IS_ENTRY_CLIENT(pEntry) &&\n"
+                      "\t\t\t\t(pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&\n"
+                      "\t\t\t\t(pAd->tr_ctl.tr_entry[pEntry->wcid].PortSecured == WPA_802_1X_PORT_SECURED))\n"
+                      "\t\t\t\tpmf_secured = TRUE;\n"
+                      "#endif /* DOT11W_PMF_SUPPORT */\n"
+                      "\t\t\tif (WdevBandIdx != ChBandIdx) {\n"
+                      "#ifdef DOT11W_PMF_SUPPORT\n"
+                      "\t\t\t\tif (pmf_secured) {\n"
+                      "\t\t\t\t\tMTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_WARN,\n"
+                      "\t\t\t\t\t\t\"PMF STA wcid%d cross-band auth ignored, trigger SA Query\\n\", pEntry->wcid);\n"
+                      "\t\t\t\t\tPMF_MlmeSAQueryReq(pAd, pEntry);\n"
+                      "\t\t\t\t\tgoto auth_failure;\n"
+                      "\t\t\t\t}\n"
+                      "#endif /* DOT11W_PMF_SUPPORT */\n"
+                      "\t\t\t\tMTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN,\n"
+                      "\t\t\t\t\t\"wcid%d exist in Band%d but Recv Auth from Band%d => Del entry\\n\",\n"
+                      "\t\t\t\t\tpEntry->wcid, WdevBandIdx, ChBandIdx);\n"
+                      "\t\t\t\tMacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);\n"
+                      "\t\t\t\tpEntry = NULL;\n"
+                      "\t\t\t} else if (!RTMPEqualMemory(pAuth_info->addr1, pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN)) {\n"
+                      "#ifdef DOT11W_PMF_SUPPORT\n"
+                      "\t\t\t\tif (pmf_secured) {\n"
+                      "\t\t\t\t\tMTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_WARN,\n"
+                      "\t\t\t\t\t\t\"PMF STA wcid%d cross-BSSID auth ignored, trigger SA Query\\n\", pEntry->wcid);\n"
+                      "\t\t\t\t\tPMF_MlmeSAQueryReq(pAd, pEntry);\n"
+                      "\t\t\t\t\tgoto auth_failure;\n"
+                      "\t\t\t\t}\n"
+                      "#endif /* DOT11W_PMF_SUPPORT */\n"
+                      "\t\t\t\tMacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);\n"
+                      "\t\t\t\tpEntry = NULL;\n"
+                      "\t\t\t\tMTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN, \"AUTH - Bssid does not match\\n\");\n"
+                      "\t\t\t} else {\n"
+                      "\t\t\t\tif (!pmf_secured)\n"
+                      "\t\t\t\t\tba_session_tear_down_all(pAd, pEntry->wcid, FALSE);\n"
+                      "\t\t\t}\n"
+                      "\t\t}\n",
+                      "904/P8a auth PMF cross-band/BSSID/BA",
+                  )
+              else:
+                  if "if (!pmf_secured)\n" not in cur:
+                      cur = must_regex_sub_once(
+                          cur,
+                          r"([ \t]*)ba_session_tear_down_all\(pAd, pEntry->wcid, FALSE\);\n",
+                          lambda m: (
+                              f"{m.group(1)}{{\n"
+                              f"{m.group(1)}\tBOOLEAN pmf_secured = FALSE;\n"
+                              f"#ifdef DOT11W_PMF_SUPPORT\n"
+                              f"{m.group(1)}\tif (IS_ENTRY_CLIENT(pEntry) &&\n"
+                              f"{m.group(1)}\t\t(pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&\n"
+                              f"{m.group(1)}\t\t(pAd->tr_ctl.tr_entry[pEntry->wcid].PortSecured == WPA_802_1X_PORT_SECURED))\n"
+                              f"{m.group(1)}\t\tpmf_secured = TRUE;\n"
+                              f"#endif /* DOT11W_PMF_SUPPORT */\n"
+                              f"{m.group(1)}\tif (!pmf_secured)\n"
+                              f"{m.group(1)}\t\tba_session_tear_down_all(pAd, pEntry->wcid, FALSE);\n"
+                              f"{m.group(1)}}}\n"
+                          ),
+                          "904/P8a chasey BA guard",
+                      )
+              diffs.append(make_unified_diff(rel, old, cur))
+              return "".join(d for d in diffs if d)
+
+          # ======================================================================
+          # LAYER B4: 905 cmm_data.c, ft.c, sta/sanity.c :: R4a/b, R6c/d, B2, B3
+          # ======================================================================
+          def gen_905_defrag_ft_amsdu_sanity(root, is_7672=False, is_chasey_7673=False):
+              diffs = []
+              # cmm_data.c :: B2 + R4a + R4b
+              rel = "embedded/common/cmm_data.c"
+              old = rd(root, rel)
+              cur = old
+
+              s, e = find_func_span(cur, "deaggregate_amsdu_announce")
+              fn = cur[s:e]
+              if "if (!wdev)" not in fn and "if (wdev == NULL)" not in fn:
+                  fn = must_sub_once(
+                      fn,
+                      "\twdev = pAd->wdev_list[wdev_idx];\n",
+                      "\twdev = pAd->wdev_list[wdev_idx];\n"
+                      "\tif (!wdev) {\n"
+                      "\t\tMTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
+                      "\t\t\t\"%s(): null wdev(%d)\\n\", __func__, wdev_idx);\n"
+                      "\t\ttr_cnt->rx_invalid_wdev++;\n"
+                      "\t\tRELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);\n"
+                      "\t\treturn 0;\n"
+                      "\t}\n",
+                      "905/B2 amsdu wdev NULL",
+                  )
+                  cur = cur[:s] + fn + cur[e:]
+
+              s, e = find_func_span(cur, "de_fragment_data_pkt")
+              fn = cur[s:e]
+              fn = must_regex_sub_once(
+                  fn,
+                  r"\t(?:UCHAR|UINT) HeaderRoom = 0;\n",
+                  "\tUINT HeaderRoom = 0;\n\tPNDIS_PACKET pOldRxPacket = NULL;\n",
+                  "905/R4 HeaderRoom+pOldRxPacket",
+              )
+              if "if (!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS))" in fn:
+                  fn = must_sub_once(
+                      fn,
+                      "#ifdef HDR_TRANS_RX_SUPPORT\n"
+                      "\tif (!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS))\n"
+                      "#endif /* HDR_TRANS_RX_SUPPORT */\n"
+                      "\t\tHeaderRoom = pData - pRxBlk->FC;\n",
+                      "#ifdef HDR_TRANS_RX_SUPPORT\n"
+                      "\tif (!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS))\n"
+                      "#endif /* HDR_TRANS_RX_SUPPORT */\n"
+                      "\t{\n"
+                      "\t\tif (pData < pRxBlk->FC)\n"
+                      "\t\t\tgoto done;\n"
+                      "\t\tHeaderRoom = pData - pRxBlk->FC;\n"
+                      "\t}\n",
+                      "905/R4 HeaderRoom chasey",
+                  )
+              else:
+                  fn = must_sub_once(
+                      fn,
+                      "\tHeaderRoom = pData - pRxBlk->FC;\n",
+                      "#ifdef HDR_TRANS_RX_SUPPORT\n"
+                      "\tif (!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS))\n"
+                      "#endif /* HDR_TRANS_RX_SUPPORT */\n"
+                      "\t{\n"
+                      "\t\tif (pData < pRxBlk->FC)\n"
+                      "\t\t\tgoto done;\n"
+                      "\t\tHeaderRoom = pData - pRxBlk->FC;\n"
+                      "\t}\n",
+                      "905/R4 HeaderRoom std",
+                  )
+              fn = must_regex_sub_once(
+                  fn,
+                  r"(\t\tif \(FC->MoreFrag && pAd->FragFrame\.pFragPacket\) \{\n)"
+                  r"(?:\t\t\tif \(HeaderRoom > MAX_FRAME_SIZE \|\| DataSize > MAX_FRAME_SIZE - HeaderRoom\) \{\n"
+                  r"\t\t\t\tRESET_FRAGFRAME\(pAd->FragFrame\);\n"
+                  r"\t\t\t\tgoto done;\n"
+                  r"\t\t\t\}\n)?"
+                  r"(\t\t\tpFragBuffer = GET_OS_PKT_DATAPTR\(pAd->FragFrame\.pFragPacket\);\n"
+                  r"#ifdef HDR_TRANS_RX_SUPPORT\n"
+                  r"\t\t\tif \(RX_BLK_TEST_FLAG\(pRxBlk, fRX_HDR_TRANS\)\) \{\n"
+                  r"\t\t\t\tpAd->FragFrame\.RxSize = DataSize \+ RXWISize;\n)"
+                  r".*?"
+                  r"(\t\t\t\tpAd->FragFrame\.Header_802_3 = TRUE;\n"
+                  r"\t\t\t\} else\n"
+                  r"#endif /\* HDR_TRANS_RX_SUPPORT \*/\n"
+                  r"\t\t\t\{\n)",
+                  r"\1"
+                  r"\t\t\tif (HeaderRoom > MAX_FRAME_SIZE || DataSize > (MAX_FRAME_SIZE - HeaderRoom)) {\n"
+                  r"\t\t\t\tRESET_FRAGFRAME(pAd->FragFrame);\n"
+                  r"\t\t\t\tgoto done;\n"
+                  r"\t\t\t}\n"
+                  r"\2"
+                  r"\t\t\t\tif (RXWISize > 0)\n"
+                  r"\t\t\t\t\tNdisMoveMemory(pFragBuffer, pRxWI, RXWISize);\n"
+                  r"\t\t\t\tif (DataSize > 0)\n"
+                  r"\t\t\t\t\tNdisMoveMemory(pFragBuffer + RXWISize, pData, DataSize);\n"
+                  r"\3"
+                  r"#ifdef HDR_TRANS_RX_SUPPORT\n"
+                  r"\t\t\t\tpAd->FragFrame.Header_802_3 = FALSE;\n"
+                  r"#endif /* HDR_TRANS_RX_SUPPORT */\n",
+                  "905/R4 FN==0 bounds+copy",
+                  flags=re.S,
+              )
+              fn = must_sub_once(
+                  fn,
+                  "\t\t\tif (pRxBlk->sec_mode == CIPHER_TKIP_NO_MIC",
+                  "\t\t\tpAd->FragFrame.sec_on = FALSE;\n"
+                  "\t\t\tpAd->FragFrame.sec_mode = pRxBlk->sec_mode;\n"
+                  "\t\t\tpAd->FragFrame.LastPN = 0;\n"
+                  "\t\t\tif (pRxBlk->sec_mode == CIPHER_TKIP_NO_MIC",
+                  "905/R4b FN==0 sec reset",
+              )
+              fn = must_regex_sub_once(
+                  fn,
+                  r"(\t\} else \{\n)(?:#ifdef FRAG_ATTACK_SUPPORT\n)",
+                  r"\1\t\tif (!pAd->FragFrame.pFragPacket) {\n"
+                  r"\t\t\tRESET_FRAGFRAME(pAd->FragFrame);\n"
+                  r"\t\t\tgoto done;\n"
+                  r"\t\t}\n"
+                  r"#ifdef FRAG_ATTACK_SUPPORT\n",
+                  "905/R4 FN>0 pFragPacket NULL",
+              )
+              fn = must_regex_sub_once(
+                  fn,
+                  r"\t\tif \((?:(?:\(pRxBlk->wcid != pAd->FragFrame\.wcid\) \|\|\n\t\t\t)?)?\(pRxBlk->SN != pAd->FragFrame\.Sequence\) \|\|\n"
+                  r"\t\t\t\(pRxBlk->FN != \(pAd->FragFrame\.LastFrag \+ 1\)\) \|\|\n"
+                  r"\t\t\t\(\(pAd->FragFrame\.sec_on\) && \(pAd->FragFrame\.sec_mode == pRxBlk->sec_mode\) &&",
+                  "\t\tif ((pRxBlk->wcid != pAd->FragFrame.wcid) ||\n"
+                  "#ifdef HDR_TRANS_RX_SUPPORT\n"
+                  "\t\t\t(pAd->FragFrame.Header_802_3 != (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) ? TRUE : FALSE)) ||\n"
+                  "#endif /* HDR_TRANS_RX_SUPPORT */\n"
+                  "\t\t\t(pRxBlk->SN != pAd->FragFrame.Sequence) ||\n"
+                  "\t\t\t(pRxBlk->FN != (pAd->FragFrame.LastFrag + 1)) ||\n"
+                  "\t\t\t(pAd->FragFrame.sec_mode != pRxBlk->sec_mode) ||\n"
+                  "\t\t\t((pAd->FragFrame.sec_on) &&",
+                  "905/R4b FN>0 sec_mode+wcid+hdr_trans",
+              )
+              fn = must_regex_sub_once(
+                  fn,
+                  r"\t\tif \((?:DataSize >= sizeof\(SNAP_802_1H\) &&\n\t\t\t)?NdisEqualMemory\(pData, SNAP_802_1H, sizeof\(SNAP_802_1H\)\)\) \{\n"
+                  r"\t\t\tMTWF_DBG\(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR, \"Find another LLC at Middle or End fragment\(SN=%d, Frag=%d\)\\n\", pRxBlk->SN, pRxBlk->FN\);\n"
+                  r"\t\t\tgoto done;\n"
+                  r"\t\t\}\n",
+                  "\t\tif ((DataSize >= sizeof(SNAP_802_1H)) &&\n"
+                  "\t\t\tNdisEqualMemory(pData, SNAP_802_1H, sizeof(SNAP_802_1H))) {\n"
+                  "\t\t\tRESET_FRAGFRAME(pAd->FragFrame);\n"
+                  "\t\t\tMTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR, \"Find another LLC at Middle or End fragment(SN=%d, Frag=%d)\\n\", pRxBlk->SN, pRxBlk->FN);\n"
+                  "\t\t\tgoto done;\n"
+                  "\t\t}\n",
+                  "905/R4a SNAP check",
+              )
+              fn = must_regex_sub_once(
+                  fn,
+                  r"done:\n.*\Z",
+                  "done:\n"
+                  "\tpOldRxPacket = pRxBlk->pRxPacket;\n\n"
+                  "\tif (bReassDone) {\n"
+                  "\t\tPNDIS_PACKET pNewFragPacket;\n"
+                  "\t\tpNewFragPacket = RTMP_AllocateFragPacketBuffer(pAd, RX_BUFFER_NORMSIZE);\n\n"
+                  "\t\tif (pNewFragPacket) {\n"
+                  "\t\t\tpRetPacket = pAd->FragFrame.pFragPacket;\n"
+                  "\t\t\tpRxBlk->pRxWI = (RXWI_STRUC *)GET_OS_PKT_DATAPTR(pRetPacket);\n"
+                  "#ifdef HDR_TRANS_RX_SUPPORT\n"
+                  "\t\t\tif (pAd->FragFrame.Header_802_3) {\n"
+                  "\t\t\t\tif (pAd->FragFrame.RxSize < RXWISize) {\n"
+                  "\t\t\t\t\tRELEASE_NDIS_PACKET(pAd, pNewFragPacket, NDIS_STATUS_FAILURE);\n"
+                  "\t\t\t\t\tRESET_FRAGFRAME(pAd->FragFrame);\n"
+                  "\t\t\t\t\tgoto fail_done;\n"
+                  "\t\t\t\t}\n"
+                  "\t\t\t\tpRxBlk->pData = GET_OS_PKT_DATAPTR(pRetPacket) + RXWISize;\n"
+                  "\t\t\t\tpRxBlk->DataSize = pAd->FragFrame.RxSize - RXWISize;\n"
+                  "\t\t\t} else\n"
+                  "#endif /* HDR_TRANS_RX_SUPPORT */\n"
+                  "\t\t\t{\n"
+                  "\t\t\t\tif (pAd->FragFrame.RxSize < (HeaderRoom + RXWISize)) {\n"
+                  "\t\t\t\t\tRELEASE_NDIS_PACKET(pAd, pNewFragPacket, NDIS_STATUS_FAILURE);\n"
+                  "\t\t\t\t\tRESET_FRAGFRAME(pAd->FragFrame);\n"
+                  "\t\t\t\t\tgoto fail_done;\n"
+                  "\t\t\t\t}\n"
+                  "\t\t\t\tpRxBlk->FC = GET_OS_PKT_DATAPTR(pRetPacket) + RXWISize;\n"
+                  "\t\t\t\tpRxBlk->pData = GET_OS_PKT_DATAPTR(pRetPacket) + HeaderRoom + RXWISize;\n"
+                  "\t\t\t\tpRxBlk->DataSize = pAd->FragFrame.RxSize - HeaderRoom - RXWISize;\n"
+                  "\t\t\t}\n\n"
+                  "\t\t\tpRxBlk->pRxPacket = pRetPacket;\n"
+                  "#ifdef HDR_TRANS_RX_SUPPORT\n"
+                  "\t\t\tif (pAd->FragFrame.Header_802_3) {\n"
+                  "\t\t\t\tstruct sk_buff *pOSPkt;\n\n"
+                  "\t\t\t\tpOSPkt = RTPKT_TO_OSPKT(pRxBlk->pRxPacket);\n"
+                  "\t\t\t\tpOSPkt->data = pRxBlk->pData;\n"
+                  "\t\t\t\tpOSPkt->len = pRxBlk->DataSize;\n"
+                  "\t\t\t\tRX_BLK_SET_FLAG(pRxBlk, fRX_HDR_TRANS);\n"
+                  "\t\t\t\tpAd->FragFrame.Header_802_3 = FALSE;\n"
+                  "\t\t\t}\n"
+                  "#endif /* HDR_TRANS_RX_SUPPORT */\n"
+                  "\t\t\tpAd->FragFrame.pFragPacket = pNewFragPacket;\n"
+                  "\t\t\tRESET_FRAGFRAME(pAd->FragFrame);\n"
+                  "\t\t\tif (pOldRxPacket)\n"
+                  "\t\t\t\tRELEASE_NDIS_PACKET(pAd, pOldRxPacket, NDIS_STATUS_FAILURE);\n"
+                  "\t\t\treturn;\n"
+                  "\t\t}\n"
+                  "\t\tRESET_FRAGFRAME(pAd->FragFrame);\n"
+                  "\t}\n\n"
+                  "fail_done:\n"
+                  "\tRELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);\n"
+                  "\tpRxBlk->pRxPacket = NULL;\n"
+                  "}\n",
+                  "905/R4a done zero-uaf zero-leak",
+                  flags=re.S,
+              )
+              cur = cur[:s] + fn + cur[e:]
+              diffs.append(make_unified_diff(rel, old, cur))
+
+              # ft.c :: R6c + R6d (+ R6b NULL/ftie_len & OCISubIE sizeof on 7673)
+              rel = "embedded/common/ft.c"
+              old = apply_901_transforms(root)[rel][1] if is_7672 else rd(root, rel)
+              cur = old
+
+              if "sizeof(pFtInfo->RSN_IE)" not in cur:
+                  cur = must_sub_once(
+                      cur,
+                      "\t\tcase IE_WPA:\n"
+                      "\t\t\tif (parse_rsn_ie(eid_ptr)) {\n\n"
+                      "\t\t\t\tif (NdisEqualMemory(eid_ptr->Octet, WPA1_OUI, sizeof(WPA1_OUI))\n"
+                      "\t\t\t\t\t\t|| NdisEqualMemory(&eid_ptr->Octet[2], WPA2_OUI, sizeof(WPA2_OUI))) {\n"
+                      "\t\t\t\t\tNdisMoveMemory(pFtInfo->RSN_IE, eid_ptr, eid_ptr->Len + 2);\n"
+                      "\t\t\t\t\tpFtInfo->RSNIE_Len = eid_ptr->Len + 2;\n"
+                      "\t\t\t\t}\n",
+                      "\t\tcase IE_WPA:\n"
+                      "\t\t\tif (parse_rsn_ie(eid_ptr) && ((eid_ptr->Len + 2) <= sizeof(pFtInfo->RSN_IE))) {\n\n"
+                      "\t\t\t\tif (NdisEqualMemory(eid_ptr->Octet, WPA1_OUI, sizeof(WPA1_OUI))\n"
+                      "\t\t\t\t\t\t|| NdisEqualMemory(&eid_ptr->Octet[2], WPA2_OUI, sizeof(WPA2_OUI))) {\n"
+                      "\t\t\t\t\tNdisMoveMemory(pFtInfo->RSN_IE, eid_ptr, eid_ptr->Len + 2);\n"
+                      "\t\t\t\t\tpFtInfo->RSNIE_Len = eid_ptr->Len + 2;\n"
+                      "\t\t\t\t}\n",
+                      "905/R6d ft.c IE_RSN",
+                  )
+
+              if not is_7672:
+                  s_m, e_m = find_func_span(cur, "FT_CalculateMIC")
+                  fm = cur[s_m:e_m]
+                  if "rsnie != NULL && rsnie_len != 0" not in fm:
+                      fm = must_sub_once(fm, "\tif (rsnie_len != 0) {\n", "\tif (rsnie != NULL && rsnie_len != 0) {\n", "905/R6b-7673 rsnie")
+                  if "mdie != NULL && mdie_len != 0" not in fm:
+                      fm = must_sub_once(fm, "\tif (mdie_len != 0) {\n", "\tif (mdie != NULL && mdie_len != 0) {\n", "905/R6b-7673 mdie")
+                  if "ftie_len >= 20" not in fm:
+                      fm = must_sub_once(
+                          fm,
+                          "\t\t/* The MIC field of the FTIE set to 0 */\n\t\tNdisZeroMemory(ftie + 4, 16);\n",
+                          "\t\t/* The MIC field of the FTIE set to 0 */\n\t\tif (ftie_len >= 20)\n\t\t\tNdisZeroMemory(ftie + 4, 16);\n",
+                          "905/R6b-7673 ftie_len",
+                      )
+                  cur = cur[:s_m] + fm + cur[e_m:]
+
+                  s_f, e_f = find_func_span(cur, "FT_FillFtIeInfo")
+                  ff = cur[s_f:e_f]
+                  if "sizeof(pFtIeInfo->OCISubIE)" not in ff and "MAX_OCI_LEN" in ff:
+                      ff = ff.replace("MAX_OCI_LEN", "sizeof(pFtIeInfo->OCISubIE)")
+                      cur = cur[:s_f] + ff + cur[e_f:]
+
+              # R6c: FT_RrbHandler safe 3-point edit (preserves all local declarations verbatim)
+              s, e = find_func_span(cur, "FT_RrbHandler")
+              fn = cur[s:e]
+              fn = must_sub_once(
+                  fn,
+                  "\tPFT_RRB pRrb = (PFT_RRB)(pPktSrc + LENGTH_802_3);\n",
+                  "\tPFT_RRB pRrb = NULL;\n",
+                  "905/R6c defer pRrb",
+              )
+              fn = must_sub_once(
+                  fn,
+                  "\tUINT16 ft_act_len = ntohs(pRrb->FTActLen);\n",
+                  "\tUINT16 ft_act_len = 0;\n",
+                  "905/R6c defer ft_act_len",
+              )
+              fn = must_regex_sub_once(
+                  fn,
+                  r"(\tif \(ApIdx >= pAd->ApCfg\.BssidNum\)\s*\n\t\treturn;\n)",
+                  r"\1\n"
+                  r"\tif (!pPktSrc || (PktLen < (INT32)(LENGTH_802_3 + offsetof(FT_RRB, Oct)))) {\n"
+                  r"\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,\n"
+                  r"\t\t\t\"Invalid FT RRB packet length (PktLen=%d)\\n\", PktLen);\n"
+                  r"\t\treturn;\n"
+                  r"\t}\n\n"
+                  r"\tpRrb = (PFT_RRB)(pPktSrc + LENGTH_802_3);\n"
+                  r"\tft_act_len = ntohs(pRrb->FTActLen);\n\n"
+                  r"\tif ((ft_act_len < (offsetof(FT_ACTION, StaMac) + MAC_ADDR_LEN)) ||\n"
+                  r"\t\t((INT32)(LENGTH_802_3 + offsetof(FT_RRB, Oct) + ft_act_len) > PktLen) ||\n"
+                  r"\t\t((ft_act_len + sizeof(HEADER_802_11)) >= MAX_MGMT_PKT_LEN)) {\n"
+                  r"\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,\n"
+                  r"\t\t\t\"Invalid FT RRB packet length (PktLen=%d, FTActLen=%u)\\n\", PktLen, ft_act_len);\n"
+                  r"\t\treturn;\n"
+                  r"\t}\n",
+                  "905/R6c validate PktLen+ft_act_len",
+              )
+              cur = cur[:s] + fn + cur[e:]
+              diffs.append(make_unified_diff(rel, old, cur))
+
+              # sta/sanity.c :: B3
+              rel = "embedded/sta/sanity.c"
+              old = rd(root, rel)
+              cur = old
+              cur = must_regex_sub_once(
+                  cur,
+                  r"(\t\t\tif \(\(pEid->Len \+ 2\) <= sizeof\(ie_list->rsnxe_ie\)\)\n"
+                  r"\t\t\t\tNdisMoveMemory\(&ie_list->rsnxe_ie, pEid, pEid->Len \+ 2\);\n"
+                  r"\t\t\telse\n"
+                  r"\t\t\t\tMTWF_DBG\(NULL, DBG_CAT_CLIENT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
+                  r"\t\t\t\t\t\"No enough buffer size for ie_list->rsnxe_ie!\\n\"\);\n\n?"
+                  r"\t\t\tie_list->rsnxe_ie_len = pEid->Len \+ 2;\n)",
+                  "\t\t\tif ((pEid->Len + 2) <= sizeof(ie_list->rsnxe_ie)) {\n"
+                  "\t\t\t\tNdisMoveMemory(&ie_list->rsnxe_ie, pEid, pEid->Len + 2);\n"
+                  "\t\t\t\tie_list->rsnxe_ie_len = pEid->Len + 2;\n"
+                  "\t\t\t} else {\n"
+                  "\t\t\t\tie_list->rsnxe_ie_len = 0;\n"
+                  "\t\t\t\tMTWF_DBG(NULL, DBG_CAT_CLIENT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,\n"
+                  "\t\t\t\t\t\"No enough buffer size for ie_list->rsnxe_ie!\\n\");\n"
+                  "\t\t\t}\n",
+                  "905/B3 rsnxe_ie_len",
+              )
+              cur = must_sub_once(
+                  cur,
+                  "\t\tcase IE_WLAN_EXTENSION:\n"
+                  "\t\t{\n"
+                  "\t\t\t/*parse EXTENSION EID*/\n"
+                  "\t\t\tUCHAR *extension_id = (UCHAR *)pEid + 2;\n",
+                  "\t\tcase IE_WLAN_EXTENSION:\n"
+                  "\t\t{\n"
+                  "\t\t\t/*parse EXTENSION EID*/\n"
+                  "\t\t\tUCHAR *extension_id = (UCHAR *)pEid + 2;\n"
+                  "\t\t\tif (pEid->Len < 1)\n"
+                  "\t\t\t\tbreak;\n",
+                  "905/B3 sta IE_WLAN_EXTENSION Len<1",
+              )
+              diffs.append(make_unified_diff(rel, old, cur))
+              return "".join(d for d in diffs if d)
+
+          # ======================================================================
+          # SYNTHESIZE 3 TARGET PATCH SETS & STRICTLY VERIFY ON ALL 6 TREES
+          # ======================================================================
+          SETS = {
+              "mt_wifi_7672": {
+                  "base": "hanwckf_7672",
+                  "targets": ["hanwckf_7672", "yuzhii0718_7672", "chasey_7672"],
+                  "patches": [
+                      ("901-mt_wifi-7672-backport-7673-ie-rsne-ft-bounds.patch", lambda r: gen_901_layer_a_7672(r)),
+                      ("902-mt_wifi-piskuit-wpa-eapol-hardening.patch",        lambda r: gen_902_wpa_eapol(r, False, True)),
+                      ("903-mt_wifi-piskuit-owe-sae-hardening.patch",          lambda r: gen_903_owe_sae(r, False)),
+                      ("904-mt_wifi-piskuit-assoc-auth-pmf-hardening.patch",   lambda r: gen_904_assoc_auth_pmf(r, True, False)),
+                      ("905-mt_wifi-defrag-ft-amsdu-sanity-hardening.patch",   lambda r: gen_905_defrag_ft_amsdu_sanity(r, True, False)),
+                  ],
+              },
+              "mt_wifi_7673_hanwckf_yuzhii": {
+                  "base": "hanwckf_7673",
+                  "targets": ["hanwckf_7673", "yuzhii0718_7673"],
+                  "patches": [
+                      ("902-mt_wifi-piskuit-wpa-eapol-hardening.patch",        lambda r: gen_902_wpa_eapol(r, False, False)),
+                      ("903-mt_wifi-piskuit-owe-sae-hardening.patch",          lambda r: gen_903_owe_sae(r, False)),
+                      ("904-mt_wifi-piskuit-assoc-auth-pmf-hardening.patch",   lambda r: gen_904_assoc_auth_pmf(r, False, False)),
+                      ("905-mt_wifi-defrag-ft-amsdu-sanity-hardening.patch",   lambda r: gen_905_defrag_ft_amsdu_sanity(r, False, False)),
+                  ],
+              },
+              "mt_wifi_7673_chasey": {
+                  "base": "chasey_7673",
+                  "targets": ["chasey_7673"],
+                  "patches": [
+                      ("902-mt_wifi-piskuit-wpa-eapol-hardening.patch",        lambda r: gen_902_wpa_eapol(r, True, False)),
+                      ("903-mt_wifi-piskuit-owe-sae-hardening.patch",          lambda r: gen_903_owe_sae(r, True)),
+                      ("904-mt_wifi-piskuit-assoc-auth-pmf-hardening.patch",   lambda r: gen_904_assoc_auth_pmf(r, False, True)),
+                      ("905-mt_wifi-defrag-ft-amsdu-sanity-hardening.patch",   lambda r: gen_905_defrag_ft_amsdu_sanity(r, False, True)),
+                  ],
+              },
+          }
+
+          def check_balance_and_symbols(orig_root, new_root, touched_rels):
+              corpus_ids = set()
+              for dp, _, fns in os.walk(orig_root):
+                  for fn in fns:
+                      if fn.endswith((".h", ".c")):
+                          try:
+                              txt = open(os.path.join(dp, fn), "r", encoding="utf-8", errors="ignore").read()
+                              corpus_ids.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", txt))
+                          except OSError:
+                              pass
+              allowed_new = {
+                  "if", "else", "for", "while", "return", "break", "goto", "sizeof", "offsetof",
+                  "static", "IN", "OUT", "NULL", "TRUE", "FALSE", "UINT", "UINT8", "UINT16",
+                  "UINT32", "INT32", "ULONG", "USHORT", "UCHAR", "BOOLEAN", "PNDIS_PACKET",
+                  "PRTMP_ADAPTER", "PEAPOL_PACKET", "PFT_RRB", "PFT_ACTION", "__func__",
+                  "requiredSize", "req_akm", "pmf_secured", "pOldRxPacket", "fail_done",
+                  "wpa_verify_eapol_key_req_mic", "tmp_buf", "pTmpEapol", "calc_mic",
+                  "eff_ver", "diff", "mic_len", "key_desc_ver", "eapol_len", "pEapol",
+              }
+              errors = []
+              for rel in sorted(touched_rels):
+                  o_txt = rd(orig_root, rel)
+                  n_txt = rd(new_root, rel)
+                  def pp_depth(s):
+                      return len(re.findall(r"(?m)^\s*#\s*(?:if|ifdef|ifndef)\b", s)) - len(re.findall(r"(?m)^\s*#\s*endif\b", s))
+                  if pp_depth(o_txt) != pp_depth(n_txt):
+                      errors.append(f"{rel}: preprocessor #if/#endif mismatch ({pp_depth(o_txt)} vs {pp_depth(n_txt)})")
+                  def strip_cs(s):
+                      s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
+                      s = re.sub(r"//[^\n]*", "", s)
+                      s = re.sub(r'"(?:\\.|[^"\\])*"', '""', s)
+                      s = re.sub(r"'(?:\\.|[^'\\])*'", "''", s)
+                      return s
+                  o_s, n_s = strip_cs(o_txt), strip_cs(n_txt)
+                  for ch_o, ch_c in [("{", "}"), ("(", ")")]:
+                      if (o_s.count(ch_o) - o_s.count(ch_c)) != (n_s.count(ch_o) - n_s.count(ch_c)):
+                          errors.append(f"{rel}: unbalanced {ch_o}{ch_c} delta")
+                  diff_lines = [
+                      l[1:] for l in difflib.unified_diff(o_txt.splitlines(), n_txt.splitlines(), n=0)
+                      if l.startswith("+") and not l.startswith("+++")
+                  ]
+                  added_code = strip_cs("\n".join(diff_lines))
+                  unknown = sorted(set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", added_code)) - corpus_ids - allowed_new)
+                  if unknown:
+                      errors.append(f"{rel}: UNKNOWN symbols not in target tree: {unknown}")
+              return errors
+
+          sha_lines, apply_logs, syntax_logs = [], [], []
+          after_matrix = {}
+
+          for set_name, cfg in SETS.items():
+              out_dir = os.path.join(PATCH_OUT_ROOT, set_name)
+              os.makedirs(out_dir, exist_ok=True)
+              base_root = ROOTS[cfg["base"]]
+              generated_files = []
+              for fname, fn_gen in cfg["patches"]:
+                  diff_txt = fn_gen(base_root)
+                  if not diff_txt.strip():
+                      raise RuntimeError(f"Empty patch generated: {set_name}/{fname}")
+                  fpath = os.path.join(out_dir, fname)
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.write(diff_txt)
+                  h = hashlib.sha256(diff_txt.encode("utf-8")).hexdigest()
+                  sha_lines.append(f"{h}  {set_name}/{fname}")
+                  generated_files.append((fname, fpath))
+
+              for tname in cfg["targets"]:
+                  src_tree = f"work/patched/{tname}"
+                  dst_tree = os.path.join(VERIFY_ROOT, tname)
+                  if os.path.exists(dst_tree):
+                      shutil.rmtree(dst_tree)
+                  shutil.copytree(src_tree, dst_tree)
+
+                  touched_rels = set()
+                  for fname, fpath in generated_files:
+                      ptxt = open(fpath, "r", encoding="utf-8").read()
+                      for m in re.finditer(r"(?m)^\+\+\+ b/mt_wifi/(.+)$", ptxt):
+                          touched_rels.add(m.group(1).strip())
+                      proc = subprocess.run(
+                          ["patch", "-d", dst_tree, "-p1", "--fuzz=0", "--no-backup-if-mismatch"],
+                          input=ptxt, text=True, capture_output=True,
+                      )
+                      out_msg = (proc.stdout + proc.stderr).strip()
+                      if proc.returncode != 0:
+                          raise RuntimeError(f"[PATCH FAIL] {tname} <- {fname}:\n{out_msg}")
+                      has_offset = bool(re.search(r"offset\s+-?\d+\s+lines", out_msg))
+                      has_fuzz = bool(re.search(r"with fuzz", out_msg))
+                      tag = "0-FUZZ/0-OFFSET" if (not has_offset and not has_fuzz) else ("OFFSET" if not has_fuzz else "FUZZ_FAIL")
+                      apply_logs.append(f"[{tag:15s}] {tname:16s} <- {fname} ({len(ptxt.splitlines())} diff lines)")
+                      if has_fuzz:
+                          raise RuntimeError(f"[FUZZ FAIL] {tname} <- {fname}:\n{out_msg}")
+
+                  sym_errs = check_balance_and_symbols(
+                      os.path.join(src_tree, "mt_wifi"), os.path.join(dst_tree, "mt_wifi"), touched_rels
+                  )
+                  if sym_errs:
+                      syntax_logs.append(f"[SYMBOL/SYNTAX FAIL] {tname}:\n  " + "\n  ".join(sym_errs))
+                      raise RuntimeError(f"Symbol/Syntax verification failed for {tname}:\n" + "\n".join(sym_errs))
+                  syntax_logs.append(f"[SYMBOL/SYNTAX PASS] {tname:16s} ({len(touched_rels)} files: 0 unknown symbols, balanced braces/#if)")
+                  after_matrix[tname] = audit_tree(os.path.join(dst_tree, "mt_wifi"))
+
+          with open(os.path.join(PATCH_OUT_ROOT, "SHA256SUMS.txt"), "w", encoding="utf-8") as f:
+              f.write("\n".join(sha_lines) + "\n")
+
+          trees = list(ROOTS.keys())
+          lines = [
+              "=== MT798x mt_wifi 6-TREE BEFORE vs AFTER HARDENING MATRIX (24 CHECKS) ===",
+              f"{'Check':<24} | " + " | ".join(f"{t:<15}" for t in trees),
+              "-" * 135,
+          ]
+          total_before, total_after = 0, 0
+          for k in AUDIT_KEYS:
+              cells = []
+              for t in trees:
+                  vb, va = before_matrix[t][k], after_matrix[t][k]
+                  if vb != "FIXED":
+                      total_before += 1
+                  if va != "FIXED":
+                      total_after += 1
+                  cells.append(f"{vb}->{va:<8}")
+              lines.append(f"{k:<24} | " + " | ".join(f"{c:<15}" for c in cells))
+          lines.append("-" * 135)
+          lines.append(f"TOTAL VULN CELLS BEFORE: {total_before} / {len(AUDIT_KEYS) * len(trees)}")
+          lines.append(f"TOTAL VULN CELLS AFTER : {total_after} / {len(AUDIT_KEYS) * len(trees)}")
+          report_txt = "\n".join(lines) + "\n"
+
+          with open(os.path.join(REPORT_DIR, "01_before_after_6tree_matrix.txt"), "w", encoding="utf-8") as f:
+              f.write(report_txt)
+          with open(os.path.join(REPORT_DIR, "02_patch_apply_verification.txt"), "w", encoding="utf-8") as f:
+              f.write("\n".join(apply_logs) + "\n")
+          with open(os.path.join(REPORT_DIR, "03_symbol_and_syntax_audit.txt"), "w", encoding="utf-8") as f:
+              f.write("\n".join(syntax_logs) + "\n")
+
+          print(report_txt)
+          print("\n=== PATCH APPLY VERIFICATION ===")
+          print("\n".join(apply_logs))
+          print("\n=== SYMBOL & SYNTAX AUDIT ===")
+          print("\n".join(syntax_logs))
+
+          if total_after != 0:
+              print(f"ERROR: {total_after} VULN cells remain after patching!", file=sys.stderr)
+              sys.exit(1)
+          PYEOF
+
+      # ========================================================================
+      # STEP 3: Write Executive Summary to GitHub Actions Step Summary & Upload
+      # ========================================================================
+      - name: Write GitHub Step Summary
+        if: always()
+        run: |
+          {
+            echo "## MT798x mt_wifi 6-Tree Security Patching & Verification Report"
+            echo ""
+            echo "### Upstream Commits"
+            echo '```text'
+            cat work/out_hardening/00_upstream_commits.txt || true
+            echo '```'
+            echo ""
+            echo "### Before vs After 24-Check Security Matrix (All 6 Trees)"
+            echo '```text'
+            cat work/out_hardening/01_before_after_6tree_matrix.txt || true
+            echo '```'
+            echo ""
+            echo "### Patch Apply Verification (0-Fuzz / 0-Offset Gate)"
+            echo '```text'
+            cat work/out_hardening/02_patch_apply_verification.txt || true
+            echo '```'
+            echo ""
+            echo "### Static C Symbol & Preprocessor Nesting Audit"
+            echo '```text'
+            cat work/out_hardening/03_symbol_and_syntax_audit.txt || true
+            echo '```'
+            echo ""
+            echo "### Generated Patch SHA256 Checksums"
+            echo '```text'
+            cat work/generated_patches/SHA256SUMS.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified OpenWrt patches & full audit trail
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt798x-mt_wifi-6tree-hardening-patches-and-audit
+          path: |
+            work/generated_patches/
+            work/out_hardening/
+          retention-days: 30
