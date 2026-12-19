@@ -1,0 +1,412 @@
+name: "Stage 1: Audit PiSKuit & Residual Vulnerabilities (7.6.7.2 vs 7.6.7.3 + patches-7673)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      print_full_7672_7673_diff:
+        description: "是否在 Log 印出 7.6.7.2 vs 7.6.7.3 關鍵安全檔案完整 Diff"
+        type: boolean
+        default: true
+      print_full_chasey_matches:
+        description: "是否在 Log 印出 chasey-dev / hanwckf patches-7673 命中片段"
+        type: boolean
+        default: true
+
+jobs:
+  audit-mt-wifi:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "1. Checkout / Prepare Workspace"
+        run: |
+          mkdir -p work/src-7672 work/src-7673 work/reports
+          ls -la work
+
+      - name: "2. Fetch hanwckf (7.6.7.2 & 7.6.7.3 tarballs + patches-7673) and chasey-dev"
+        run: |
+          echo "=== Clone hanwckf/immortalwrt-mt798x (openwrt-21.02) ==="
+          git clone --depth=1 --branch openwrt-21.02 --filter=blob:none --sparse \
+            https://github.com/hanwckf/immortalwrt-mt798x.git work/hanwckf
+          cd work/hanwckf
+          git sparse-checkout set dl package/mtk/drivers/mt_wifi
+          cd ../..
+
+          echo "=== Clone chasey-dev/immortalwrt-mt798x-rebase (default branch) ==="
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git work/chasey
+          cd work/chasey
+          git sparse-checkout set package/mtk/drivers/mt_wifi
+          echo "chasey-dev HEAD:"
+          git log -n 5 --oneline
+          cd ../..
+
+      - name: "3. Verify Tarball MD5 & Extract 7.6.7.2 and 7.6.7.3"
+        run: |
+          set -e
+          TAR_7672="work/hanwckf/dl/mt79xx_20231229-4012a0.tar.xz"
+          TAR_7673="work/hanwckf/dl/mt79xx_20250408-705eb4.tar.xz"
+
+          ls -lh "$TAR_7672" "$TAR_7673"
+          MD5_7672=$(md5sum "$TAR_7672" | awk '{print $1}')
+          MD5_7673=$(md5sum "$TAR_7673" | awk '{print $1}')
+          echo "7.6.7.2 MD5: $MD5_7672 (expected: 2942fb4d135ac41e628f4151a93d4c14)"
+          echo "7.6.7.3 MD5: $MD5_7673 (expected: 2a5278e433d03e8506832e84b580fd0a)"
+
+          test "$MD5_7672" = "2942fb4d135ac41e628f4151a93d4c14"
+          test "$MD5_7673" = "2a5278e433d03e8506832e84b580fd0a"
+
+          tar -xJf "$TAR_7672" -C work/src-7672
+          tar -xJf "$TAR_7673" -C work/src-7673
+
+          echo "=== Top-level extracted dirs ==="
+          find work/src-7672 -maxdepth 3 -type d
+          find work/src-7673 -maxdepth 3 -type d
+
+      - name: "4. Deep Source Audit: Locate Exact Lines & Snippets in 7.6.7.2 and 7.6.7.3"
+        run: |
+          python3 - << 'EOF' | tee work/reports/01-source-vuln-locations.txt
+          import os, re, glob
+
+          def find_mt_wifi_root(base):
+              for root, dirs, files in os.walk(base):
+                  if "embedded" in dirs and os.path.isdir(os.path.join(root, "embedded", "security")):
+                      return root
+              return base
+
+          ROOT_7672 = find_mt_wifi_root("work/src-7672")
+          ROOT_7673 = find_mt_wifi_root("work/src-7673")
+
+          print(f"Resolved 7.6.7.2 mt_wifi root: {ROOT_7672}")
+          print(f"Resolved 7.6.7.3 mt_wifi root: {ROOT_7673}")
+          print("=" * 100)
+
+          # 定義要精準定位的所有漏洞特徵 (PiSKuit 新增/回歸 + SAEnguine 殘存)
+          TARGETS = [
+              {
+                  "id": "P1-AKM-CHECK",
+                  "title": "[PiSKuit 總根因] WPACheckAKM 寬鬆檢查與 AKMMap 污染",
+                  "rel_glob": "embedded/security/cmm_wpa.c",
+                  "patterns": [r"WPACheckAKM\s*\(", r"self_akmmap\s*&\s*pSecConfigEntry->AKMMap"],
+                  "before": 10, "after": 35,
+              },
+              {
+                  "id": "P1-RSN-PARSE",
+                  "title": "[PiSKuit P1 + SAEnguine 舊洞] RSN IE 解析 / AKM Count / Pairwise Count / PMKID Count",
+                  "rel_glob": "embedded/security/cmm_wpa.c",
+                  "patterns": [r"WPAValidateRSNIE\s*\(", r"ParseRSNIE\s*\(", r"WpaCheckAkmp", r"AKMMap\s*\|="],
+                  "before": 6, "after": 30,
+              },
+              {
+                  "id": "P2-P3-P5-PMK-COPY",
+                  "title": "[PiSKuit P2/P3/P5] ap_mgmt_assoc.c 跳過 SAE/OWE/DPP 的 PMK 複製",
+                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
+                  "patterns": [r"IS_AKM_DPP", r"IS_AKM_OWE", r"CopyMemory.*PMK", r"NdisMoveMemory.*PMK"],
+                  "before": 12, "after": 25,
+              },
+              {
+                  "id": "P3-P5-OWE-ASSOC",
+                  "title": "[PiSKuit P3/P5] ap_mgmt_assoc.c 觸發 OWE 處理與 build_owe_dh_ie 呼叫點",
+                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
+                  "patterns": [r"build_owe_dh_ie", r"process_owe_dh_ie", r"owe_calculate_secret"],
+                  "before": 15, "after": 25,
+              },
+              {
+                  "id": "P3-BUILD-OWE-DH-IE",
+                  "title": "[PiSKuit P3 + 舊洞] owe.c build_owe_dh_ie 與 OWE DH IE 長度/複製邏輯",
+                  "rel_glob": "embedded/security/owe.c",
+                  "patterns": [r"build_owe_dh_ie\s*\(", r"extract_pair_owe_dh_ie", r"owe_dh_ie"],
+                  "before": 8, "after": 40,
+              },
+              {
+                  "id": "P6-OWE-INF-LOOP",
+                  "title": "[PiSKuit P6 核心凍結] owe.c 無窮迴圈 while (peer_pub_point->y == NULL)",
+                  "rel_glob": "embedded/security/owe.c",
+                  "patterns": [r"ecc_point_find_by_x", r"peer_pub_point->y\s*==\s*NULL"],
+                  "before": 15, "after": 25,
+              },
+              {
+                  "id": "P4-MSG1-OWE-PMKID",
+                  "title": "[PiSKuit P4 當機重啟] WPABuildPairMsg1 複製 OWE PMKID NULL 解參考 & 全零 PMK 檢查點",
+                  "rel_glob": "embedded/security/cmm_wpa.c",
+                  "patterns": [r"WPABuildPairMsg1\s*\(", r"owe.*pmkid", r"IS_AKM_OWE.*pmkid"],
+                  "before": 10, "after": 35,
+              },
+              {
+                  "id": "P7-SAE-DELETE-BREAK",
+                  "title": "[PiSKuit P7 WPA3 雙紀錄] delete_saeinstance_entry 過早 break 與呼叫點",
+                  "rel_glob": "embedded/**/*.c",
+                  "patterns": [r"delete_saeinstance_entry\s*\(", r"sae_ins\["],
+                  "before": 8, "after": 25,
+              },
+              {
+                  "id": "P7-SAE-COMMIT-SLOT",
+                  "title": "[PiSKuit P7] SAE Commit 建立第二筆實例 / 槽位分配邏輯",
+                  "rel_glob": "embedded/security/sae.c",
+                  "patterns": [r"sae_search_retransmit_instance", r"sae_create_instance", r"sae_auth_req_action", r"sae_handle_auth"],
+                  "before": 8, "after": 35,
+              },
+              {
+                  "id": "P8-CROSS-BSS-ASSOC",
+                  "title": "[PiSKuit P8 / PoC 12] 跨 BSS AssocReq / ReassocReq 未驗證即刪除他 BSS 客戶端",
+                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
+                  "patterns": [r"APPeerAssocReqAction\s*\(", r"APPeerReassocReqAction\s*\(", r"MacTableDeleteEntry", r"PeerAssocReqCmmSanity"],
+                  "before": 10, "after": 25,
+              },
+              {
+                  "id": "RESIDUAL-REASSOC-WIPE",
+                  "title": "[殘存舊洞] 被拒絕的 Re-association 清除已連線客戶端金鑰",
+                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
+                  "patterns": [r"isReassoc", r"WPAStart4WayHS", r"SecConfig.*PMK", r"MLME_SUCCESS"],
+                  "before": 6, "after": 18,
+                  "max_hits": 8,
+              },
+              {
+                  "id": "RESIDUAL-EAPOL-KEYREQ-MIC",
+                  "title": "[殘存舊洞] EAPOL-Key Request 未檢查 MIC",
+                  "rel_glob": "embedded/security/cmm_wpa.c",
+                  "patterns": [r"PeerEapolKeyReq", r"KeyInfo\.Request", r"EAPOL_KEY_REQUEST"],
+                  "before": 10, "after": 35,
+              },
+              {
+                  "id": "RESIDUAL-HT-OP-IE",
+                  "title": "[殘存舊洞 / 7.6.7.3 差異] HT Operation Element 長度檢查",
+                  "rel_glob": "embedded/**/*.c",
+                  "patterns": [r"IE_ADD_HT", r"IE_HT_OP", r"ADD_HT_INFO_IE"],
+                  "before": 6, "after": 16,
+                  "max_hits": 12,
+              },
+              {
+                  "id": "RESIDUAL-FRAG-REASM",
+                  "title": "[殘存舊洞 / 7.6.7.3 差異] 第一分片大於重組緩衝區 (Fragment Reassembly)",
+                  "rel_glob": "embedded/**/*.c",
+                  "patterns": [r"FragFrame", r"MAX_FRAG_SIZE", r"rx_defrag", r"defragment"],
+                  "before": 8, "after": 20,
+                  "max_hits": 10,
+              },
+              {
+                  "id": "RESIDUAL-FT-SUBELEM-MIC",
+                  "title": "[殘存舊洞 / 7.6.7.3 差異] Fast-Roaming (FT) 子元素 / MIC Buffer / FT Relay",
+                  "rel_glob": "embedded/common/ft*.c",
+                  "patterns": [r"FT_ParseFtIE", r"FT_FillFtIeInfo", r"FT_MIC", r"FT_RrbHandler", r"FT_KDP_"],
+                  "before": 6, "after": 25,
+                  "max_hits": 12,
+              },
+              {
+                  "id": "RESIDUAL-AMSDU-TWT-DFS",
+                  "title": "[殘存舊洞] A-MSDU 短子幀 / Broadcast TWT 迴圈 / Radar Report",
+                  "rel_glob": "embedded/**/*.c",
+                  "patterns": [r"deaggregate_amsdu", r"twt_agrt", r"btwt", r"PeerMeasureReportAction", r"RRM_PeerMeasureRepAction"],
+                  "before": 6, "after": 22,
+                  "max_hits": 10,
+              },
+          ]
+
+          def scan_tree(label, root_dir):
+              print(f"\n{'#' * 100}")
+              print(f"### AUDIT TARGET: {label} ({root_dir})")
+              print(f"{'#' * 100}")
+              for t in TARGETS:
+                  print(f"\n--- [{t['id']}] {t['title']} ---")
+                  pattern_objs = [re.compile(p) for p in t["patterns"]]
+                  files = sorted(glob.glob(os.path.join(root_dir, t["rel_glob"]), recursive=True))
+                  if not files:
+                      print(f"  [!] 找不到符合路徑: {t['rel_glob']}")
+                      continue
+                  hit_count = 0
+                  max_hits = t.get("max_hits", 20)
+                  for fpath in files:
+                      try:
+                          with open(fpath, "r", errors="replace") as f:
+                              lines = f.readlines()
+                      except Exception as e:
+                          print(f"  [!] 無法讀取 {fpath}: {e}")
+                          continue
+                      rel = os.path.relpath(fpath, root_dir)
+                      matched_ranges = []
+                      for idx, line in enumerate(lines, start=1):
+                          for po in pattern_objs:
+                              if po.search(line):
+                                  start = max(1, idx - t["before"])
+                                  end = min(len(lines), idx + t["after"])
+                                  matched_ranges.append((start, end, idx, po.pattern))
+                                  break
+                      # 合併重疊區間避免洗版
+                      merged = []
+                      for s, e, hit_ln, pat in matched_ranges:
+                          if merged and s <= merged[-1][1] + 2:
+                              ms, me, hits = merged[-1]
+                              hits.append((hit_ln, pat))
+                              merged[-1] = (ms, max(me, e), hits)
+                          else:
+                              merged.append((s, e, [(hit_ln, pat)]))
+                      for s, e, hits in merged:
+                          if hit_count >= max_hits:
+                              break
+                          hit_count += 1
+                          hit_desc = ", ".join([f"L{ln}({pat})" for ln, pat in hits[:5]])
+                          print(f"\n  >>> FILE: {rel} | LINES: L{s}-L{e} | HITS: {hit_desc}")
+                          for ln in range(s, e + 1):
+                              mark = ">>" if any(h[0] == ln for h in hits) else "  "
+                              print(f"  {mark} {ln:5d} | {lines[ln-1].rstrip()}")
+                  if hit_count == 0:
+                      print("  [無命中]")
+
+          scan_tree("mt_wifi 7.6.7.2 (20231229-4012a0)", ROOT_7672)
+          scan_tree("mt_wifi 7.6.7.3 (20250408-705eb4)", ROOT_7673)
+          EOF
+
+      - name: "5. Diff 7.6.7.2 vs 7.6.7.3 on Security/Mgmt Files (Find Official 7.6.7.3 Fixes Missing in 7.6.7.2)"
+        run: |
+          python3 - << 'EOF' | tee work/reports/02-diff-7672-vs-7673-security.txt
+          import os, subprocess
+
+          def find_mt_wifi_root(base):
+              for root, dirs, files in os.walk(base):
+                  if "embedded" in dirs and os.path.isdir(os.path.join(root, "embedded", "security")):
+                      return root
+              return base
+
+          R72 = find_mt_wifi_root("work/src-7672")
+          R73 = find_mt_wifi_root("work/src-7673")
+
+          WATCH_FILES = [
+              "embedded/security/cmm_wpa.c",
+              "embedded/security/owe.c",
+              "embedded/security/sae.c",
+              "embedded/security/pmf.c",
+              "embedded/fsm/ap_mgmt_assoc.c",
+              "embedded/fsm/ap_mgmt_auth.c",
+              "embedded/common/cmm_sanity.c",
+              "embedded/common/cmm_data.c",
+              "embedded/common/ft.c",
+              "embedded/common/ft_tlv.c",
+              "embedded/common/ft_iocl.c",
+              "embedded/common/gas.c",
+              "embedded/common/wnm.c",
+              "embedded/common/rrm.c",
+              "embedded/common/rrm_sanity.c",
+              "embedded/common/wsc.c",
+              "embedded/common/wsc_v2.c",
+              "embedded/mgmt/mgmt_entrytb.c",
+              "embedded/mgmt/mgmt_ht.c",
+              "embedded/ap/ap_data.c",
+              "embedded/ap/ap_auth.c",
+              "embedded/ap/ap_assoc.c",
+          ]
+
+          print("=" * 100)
+          print("7.6.7.2 vs 7.6.7.3 CRITICAL SECURITY FILE DIFF SUMMARY")
+          print("=" * 100)
+
+          # 先列出整個 embedded/ 差異檔名清單
+          res_all = subprocess.run(
+              ["diff", "-rq", os.path.join(R72, "embedded"), os.path.join(R73, "embedded")],
+              capture_output=True, text=True
+          )
+          print("--- All changed files under embedded/ ---")
+          print(res_all.stdout[:8000])
+
+          print_full = "${{ inputs.print_full_7672_7673_diff }}" == "true"
+          for rel in WATCH_FILES:
+              f72 = os.path.join(R72, rel)
+              f73 = os.path.join(R73, rel)
+              if not (os.path.exists(f72) and os.path.exists(f73)):
+                  continue
+              res = subprocess.run(["diff", "-u", "-p", f72, f73], capture_output=True, text=True)
+              if res.stdout:
+                  lines = res.stdout.splitlines()
+                  print(f"\n>>> DIFF FOUND: {rel} ({len(lines)} diff lines)")
+                  if print_full:
+                      # 若單檔 diff 超過 400 行只印前 400 行於 stdout，完整版仍會存成檔案
+                      for ln in lines[:400]:
+                          print(ln)
+                      if len(lines) > 400:
+                          print(f"... [截斷，完整內容請見 artifact 報告，共 {len(lines)} 行] ...")
+              else:
+                  print(f"[IDENTICAL] {rel}")
+          EOF
+
+      - name: "6. Inspect chasey-dev & hanwckf patches-7673 Folders for PiSKuit / SAEnguine Fixes"
+        run: |
+          python3 - << 'EOF' | tee work/reports/03-community-patches-7673-audit.txt
+          import os, re, glob
+
+          KEYWORDS = [
+              "WPACheckAKM", "AKMMap", "build_owe_dh_ie", "owe_dh_ie", "ecc_point_find_by_x",
+              "WPABuildPairMsg1", "delete_saeinstance_entry", "sae_ins", "SAE_ACCEPTED",
+              "PMK", "APPeerAssocReqAction", "APPeerReassocReqAction", "MacTableDeleteEntry",
+              "PeerAssocReqCmmSanity", "PeerEapolKeyReq", "KeyInfo", "PMF", "SaQuery",
+              "WscConfMode", "get_random_bytes", "GAS", "FT_ParseFtIE", "FragFrame",
+              "IE_ADD_HT", "IS_AKM_DPP", "IS_AKM_OWE", "IS_AKM_SAE", "btwt", "twt"
+          ]
+          KW_RE = re.compile("|".join(re.escape(k) for k in KEYWORDS))
+
+          def audit_patch_repo(repo_name, base_dir):
+              print("\n" + "#" * 100)
+              print(f"### COMMUNITY PATCH AUDIT: {repo_name}")
+              print("#" * 100)
+              patch_dirs = sorted(glob.glob(os.path.join(base_dir, "**/patches*"), recursive=True))
+              if not patch_dirs:
+                  print(f"  [!] 找不到任何 patches* 資料夾於 {base_dir}")
+                  return
+              for pdir in patch_dirs:
+                  if not os.path.isdir(pdir):
+                      continue
+                  patches = sorted(glob.glob(os.path.join(pdir, "*.patch")))
+                  print(f"\n=== Directory: {os.path.relpath(pdir, base_dir)} ({len(patches)} patch files) ===")
+                  for p in patches:
+                      print(f"  - {os.path.basename(p)}")
+
+                  print("\n--- Keyword Hits Inside Each Patch ---")
+                  print_full = "${{ inputs.print_full_chasey_matches }}" == "true"
+                  for p in patches:
+                      with open(p, "r", errors="replace") as f:
+                          lines = f.readlines()
+                      # 按檔案與 hunk 切分
+                      cur_file = "(header)"
+                      cur_hunk = ""
+                      hunks = []
+                      buf = []
+                      hunk_start_ln = 1
+                      for idx, line in enumerate(lines, start=1):
+                          if line.startswith("+++ "):
+                              cur_file = line.strip()
+                          elif line.startswith("@@ "):
+                              if buf:
+                                  hunks.append((cur_file, cur_hunk, hunk_start_ln, idx - 1, buf))
+                              cur_hunk = line.strip()
+                              hunk_start_ln = idx
+                              buf = [line]
+                          else:
+                              if cur_hunk:
+                                  buf.append(line)
+                      if buf:
+                          hunks.append((cur_file, cur_hunk, hunk_start_ln, len(lines), buf))
+
+                      matched_hunks = []
+                      for cfile, chunk, s_ln, e_ln, hlines in hunks:
+                          text = "".join(hlines)
+                          found = sorted(set(KW_RE.findall(text)))
+                          if found:
+                              matched_hunks.append((cfile, chunk, s_ln, e_ln, found, hlines))
+
+                      if matched_hunks:
+                          print(f"\n>>> PATCH FILE: {os.path.basename(p)} (共 {len(matched_hunks)} 個相關 hunk)")
+                          for cfile, chunk, s_ln, e_ln, found, hlines in matched_hunks:
+                              print(f"    Target: {cfile} | Patch Lines: L{s_ln}-L{e_ln} | Hunk: {chunk}")
+                              print(f"    Keywords: {', '.join(found)}")
+                              if print_full:
+                                  for offset, hl in enumerate(hlines[:80]):
+                                      print(f"      {s_ln + offset:5d} | {hl.rstrip()}")
+                                  if len(hlines) > 80:
+                                      print(f"      ... [此 hunk 超過 80 行，共 {len(hlines)} 行] ...")
+
+          audit_patch_repo("chasey-dev/immortalwrt-mt798x-rebase", "work/chasey")
+          audit_patch_repo("hanwckf/immortalwrt-mt798x", "work/hanwckf")
+          EOF
+
+      - name: "7. Upload Full Audit Reports as Artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt-wifi-7672-7673-piskuit-audit-reports
+          path: work/reports/*.txt
+          retention-days: 14
