@@ -1,412 +1,521 @@
-name: "Stage 1: Audit PiSKuit & Residual Vulnerabilities (7.6.7.2 vs 7.6.7.3 + patches-7673)"
+name: "Audit PiSKuit & Residual Vulns (Safe-Bounded Chunked Edition)"
 
 on:
   workflow_dispatch:
     inputs:
-      print_full_7672_7673_diff:
-        description: "是否在 Log 印出 7.6.7.2 vs 7.6.7.3 關鍵安全檔案完整 Diff"
-        type: boolean
-        default: true
-      print_full_chasey_matches:
-        description: "是否在 Log 印出 chasey-dev / hanwckf patches-7673 命中片段"
-        type: boolean
-        default: true
+      max_file_kb:
+        description: "Hard max size per output .txt file (KB, recommended 28-30)"
+        required: false
+        default: "28"
+      max_batch_kb:
+        description: "Hard max total size per chat upload batch (KB, recommended 95-100)"
+        required: false
+        default: "95"
 
 jobs:
-  audit-mt-wifi:
+  audit-mt-wifi-safe:
     runs-on: ubuntu-latest
     steps:
-      - name: "1. Checkout / Prepare Workspace"
+      - name: Install tools
         run: |
-          mkdir -p work/src-7672 work/src-7673 work/reports
-          ls -la work
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl git jq xz-utils python3
 
-      - name: "2. Fetch hanwckf (7.6.7.2 & 7.6.7.3 tarballs + patches-7673) and chasey-dev"
+      - name: Clone upstream & TW641 SAEnguine repos
         run: |
-          echo "=== Clone hanwckf/immortalwrt-mt798x (openwrt-21.02) ==="
-          git clone --depth=1 --branch openwrt-21.02 --filter=blob:none --sparse \
-            https://github.com/hanwckf/immortalwrt-mt798x.git work/hanwckf
-          cd work/hanwckf
-          git sparse-checkout set dl package/mtk/drivers/mt_wifi
-          cd ../..
+          mkdir -p work/repos
+          git clone --filter=blob:none --branch openwrt-21.02 --single-branch \
+            https://github.com/hanwckf/immortalwrt-mt798x.git work/repos/hanwckf
+          git clone --depth=1 \
+            https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git work/repos/chasey
+          git clone --depth=1 \
+            https://github.com/TW641/MediaTek-MTK-SAEnguine-Wi-Fi-vulnerabilities-mt_wifi-backport-patches.git work/repos/tw641-saenguine
 
-          echo "=== Clone chasey-dev/immortalwrt-mt798x-rebase (default branch) ==="
-          git clone --depth=1 --filter=blob:none --sparse \
-            https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git work/chasey
-          cd work/chasey
-          git sparse-checkout set package/mtk/drivers/mt_wifi
-          echo "chasey-dev HEAD:"
-          git log -n 5 --oneline
-          cd ../..
-
-      - name: "3. Verify Tarball MD5 & Extract 7.6.7.2 and 7.6.7.3"
+      - name: Fetch latest TW641 SAEnguine Release assets (if any)
         run: |
-          set -e
-          TAR_7672="work/hanwckf/dl/mt79xx_20231229-4012a0.tar.xz"
-          TAR_7673="work/hanwckf/dl/mt79xx_20250408-705eb4.tar.xz"
+          mkdir -p work/tw641-release
+          curl -fsSL "https://api.github.com/repos/TW641/MediaTek-MTK-SAEnguine-Wi-Fi-vulnerabilities-mt_wifi-backport-patches/releases/latest" \
+            -o work/tw641-release/release.json || true
+          python3 - <<'PYEOF'
+          import json, os, urllib.request, tarfile, zipfile
+          rj = "work/tw641-release/release.json"
+          if not os.path.exists(rj):
+              raise SystemExit(0)
+          data = json.load(open(rj))
+          print("Latest TW641 release tag:", data.get("tag_name"))
+          for asset in data.get("assets", []):
+              name = asset["name"]
+              url = asset["browser_download_url"]
+              if name.endswith((".patch", ".tar.gz", ".tgz", ".tar.xz", ".zip", ".txt")):
+                  out = os.path.join("work/tw641-release", name)
+                  print("Downloading:", name)
+                  try:
+                      urllib.request.urlretrieve(url, out)
+                      if name.endswith((".tar.gz", ".tgz", ".tar.xz")):
+                          with tarfile.open(out) as tf:
+                              tf.extractall(out + "_dir")
+                      elif name.endswith(".zip"):
+                          with zipfile.ZipFile(out) as zf:
+                              zf.extractall(out + "_dir")
+                  except Exception as e:
+                      print("Skip asset error:", name, e)
+          PYEOF
 
-          ls -lh "$TAR_7672" "$TAR_7673"
-          MD5_7672=$(md5sum "$TAR_7672" | awk '{print $1}')
-          MD5_7673=$(md5sum "$TAR_7673" | awk '{print $1}')
-          echo "7.6.7.2 MD5: $MD5_7672 (expected: 2942fb4d135ac41e628f4151a93d4c14)"
-          echo "7.6.7.3 MD5: $MD5_7673 (expected: 2a5278e433d03e8506832e84b580fd0a)"
-
-          test "$MD5_7672" = "2942fb4d135ac41e628f4151a93d4c14"
-          test "$MD5_7673" = "2a5278e433d03e8506832e84b580fd0a"
-
-          tar -xJf "$TAR_7672" -C work/src-7672
-          tar -xJf "$TAR_7673" -C work/src-7673
-
-          echo "=== Top-level extracted dirs ==="
-          find work/src-7672 -maxdepth 3 -type d
-          find work/src-7673 -maxdepth 3 -type d
-
-      - name: "4. Deep Source Audit: Locate Exact Lines & Snippets in 7.6.7.2 and 7.6.7.3"
+      - name: Download & MD5-verify mt_wifi 7.6.7.2 and 7.6.7.3 tarballs
         run: |
-          python3 - << 'EOF' | tee work/reports/01-source-vuln-locations.txt
-          import os, re, glob
+          mkdir -p work/tarballs work/src/7672 work/src/7673
+          python3 - <<'PYEOF'
+          import os, re, subprocess, hashlib, urllib.request
 
-          def find_mt_wifi_root(base):
+          TARGETS = {
+              "7672": "2942fb4d135ac41e628f4151a93d4c14",
+              "7673": "2a5278e433d03e8506832e84b580fd0a",
+          }
+          REPO = "work/repos/hanwckf"
+          MK_PATH = "package/mtk/drivers/mt_wifi/Makefile"
+
+          def parse_mk(text):
+              vars_map = {}
+              for line in text.splitlines():
+                  m = re.match(r"^\s*([A-Za-z0-9_]+)\s*[:+?]?=\s*(.*?)\s*$", line)
+                  if m:
+                      vars_map[m.group(1)] = m.group(2)
+              def expand(val):
+                  for _ in range(8):
+                      new = re.sub(r"\$\(([A-Za-z0-9_]+)\)", lambda x: vars_map.get(x.group(1), x.group(0)), val)
+                      if new == val:
+                          break
+                      val = new
+                  return val
+              return {k: expand(v) for k, v in vars_map.items()}
+
+          commits = subprocess.check_output(
+              ["git", "-C", REPO, "log", "--format=%H", "--", MK_PATH],
+              text=True
+          ).splitlines()
+
+          found = {}
+          for c in commits:
+              mk = subprocess.check_output(["git", "-C", REPO, "show", f"{c}:{MK_PATH}"], text=True)
+              for ver, md5 in TARGETS.items():
+                  if ver not in found and md5 in mk:
+                      found[ver] = (c, parse_mk(mk))
+              if len(found) == len(TARGETS):
+                  break
+
+          for ver, md5 in TARGETS.items():
+              if ver not in found:
+                  raise SystemExit(f"ERROR: Could not locate Makefile commit for {ver} ({md5})")
+              c, kv = found[ver]
+              pkg_source = kv.get("PKG_SOURCE", "")
+              url_raw = kv.get("PKG_SOURCE_URL", "")
+              urls = []
+              for token in url_raw.split():
+                  if token.startswith("http"):
+                      urls.append(token.rstrip("/") + "/" + pkg_source)
+              urls.append(f"https://downloads.immortalwrt.org/sources/{pkg_source}")
+              urls.append(f"https://sources.openwrt.org/{pkg_source}")
+
+              dest = f"work/tarballs/{ver}_{pkg_source}"
+              ok = False
+              for u in urls:
+                  print(f"[{ver}] Trying {u}")
+                  try:
+                      urllib.request.urlretrieve(u, dest)
+                      got = hashlib.md5(open(dest, "rb").read()).hexdigest()
+                      if got == md5:
+                          print(f"[{ver}] MD5 OK: {got}")
+                          ok = True
+                          break
+                      else:
+                          print(f"[{ver}] MD5 mismatch: got {got}, want {md5}")
+                  except Exception as e:
+                      print(f"[{ver}] Fetch failed: {e}")
+              if not ok:
+                  raise SystemExit(f"ERROR: Failed to download verified tarball for {ver}")
+
+              subprocess.check_call(["tar", "-xf", dest, "-C", f"work/src/{ver}"])
+          PYEOF
+
+      - name: Run Safe-Bounded Audit & Chunked Exporter
+        env:
+          MAX_FILE_KB: ${{ inputs.max_file_kb }}
+          MAX_BATCH_KB: ${{ inputs.max_batch_kb }}
+        run: |
+          cat <<'PYEOF' > work/audit_safe_export.py
+          import os, re, glob, hashlib, difflib, subprocess
+
+          MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_KB", "28")) * 1024
+          MAX_BATCH_BYTES = int(os.environ.get("MAX_BATCH_KB", "95")) * 1024
+          MAX_BATCH_FILES = 4
+          OUT_DIR = "work/out"
+          os.makedirs(OUT_DIR, exist_ok=True)
+
+          def find_root(base):
               for root, dirs, files in os.walk(base):
-                  if "embedded" in dirs and os.path.isdir(os.path.join(root, "embedded", "security")):
-                      return root
-              return base
+                  if "cmm_wpa.c" in files and os.path.basename(root) == "security":
+                      return os.path.dirname(os.path.dirname(root))
+              raise SystemExit(f"Cannot locate mt_wifi root under {base}")
 
-          ROOT_7672 = find_mt_wifi_root("work/src-7672")
-          ROOT_7673 = find_mt_wifi_root("work/src-7673")
+          R72 = find_root("work/src/7672")
+          R73 = find_root("work/src/7673")
 
-          print(f"Resolved 7.6.7.2 mt_wifi root: {ROOT_7672}")
-          print(f"Resolved 7.6.7.3 mt_wifi root: {ROOT_7673}")
-          print("=" * 100)
+          def read_lines(root, rel):
+              p = os.path.join(root, rel)
+              if not os.path.exists(p):
+                  return None
+              with open(p, "r", errors="replace") as f:
+                  return f.readlines()
 
-          # 定義要精準定位的所有漏洞特徵 (PiSKuit 新增/回歸 + SAEnguine 殘存)
-          TARGETS = [
-              {
-                  "id": "P1-AKM-CHECK",
-                  "title": "[PiSKuit 總根因] WPACheckAKM 寬鬆檢查與 AKMMap 污染",
-                  "rel_glob": "embedded/security/cmm_wpa.c",
-                  "patterns": [r"WPACheckAKM\s*\(", r"self_akmmap\s*&\s*pSecConfigEntry->AKMMap"],
-                  "before": 10, "after": 35,
-              },
-              {
-                  "id": "P1-RSN-PARSE",
-                  "title": "[PiSKuit P1 + SAEnguine 舊洞] RSN IE 解析 / AKM Count / Pairwise Count / PMKID Count",
-                  "rel_glob": "embedded/security/cmm_wpa.c",
-                  "patterns": [r"WPAValidateRSNIE\s*\(", r"ParseRSNIE\s*\(", r"WpaCheckAkmp", r"AKMMap\s*\|="],
-                  "before": 6, "after": 30,
-              },
-              {
-                  "id": "P2-P3-P5-PMK-COPY",
-                  "title": "[PiSKuit P2/P3/P5] ap_mgmt_assoc.c 跳過 SAE/OWE/DPP 的 PMK 複製",
-                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
-                  "patterns": [r"IS_AKM_DPP", r"IS_AKM_OWE", r"CopyMemory.*PMK", r"NdisMoveMemory.*PMK"],
-                  "before": 12, "after": 25,
-              },
-              {
-                  "id": "P3-P5-OWE-ASSOC",
-                  "title": "[PiSKuit P3/P5] ap_mgmt_assoc.c 觸發 OWE 處理與 build_owe_dh_ie 呼叫點",
-                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
-                  "patterns": [r"build_owe_dh_ie", r"process_owe_dh_ie", r"owe_calculate_secret"],
-                  "before": 15, "after": 25,
-              },
-              {
-                  "id": "P3-BUILD-OWE-DH-IE",
-                  "title": "[PiSKuit P3 + 舊洞] owe.c build_owe_dh_ie 與 OWE DH IE 長度/複製邏輯",
-                  "rel_glob": "embedded/security/owe.c",
-                  "patterns": [r"build_owe_dh_ie\s*\(", r"extract_pair_owe_dh_ie", r"owe_dh_ie"],
-                  "before": 8, "after": 40,
-              },
-              {
-                  "id": "P6-OWE-INF-LOOP",
-                  "title": "[PiSKuit P6 核心凍結] owe.c 無窮迴圈 while (peer_pub_point->y == NULL)",
-                  "rel_glob": "embedded/security/owe.c",
-                  "patterns": [r"ecc_point_find_by_x", r"peer_pub_point->y\s*==\s*NULL"],
-                  "before": 15, "after": 25,
-              },
-              {
-                  "id": "P4-MSG1-OWE-PMKID",
-                  "title": "[PiSKuit P4 當機重啟] WPABuildPairMsg1 複製 OWE PMKID NULL 解參考 & 全零 PMK 檢查點",
-                  "rel_glob": "embedded/security/cmm_wpa.c",
-                  "patterns": [r"WPABuildPairMsg1\s*\(", r"owe.*pmkid", r"IS_AKM_OWE.*pmkid"],
-                  "before": 10, "after": 35,
-              },
-              {
-                  "id": "P7-SAE-DELETE-BREAK",
-                  "title": "[PiSKuit P7 WPA3 雙紀錄] delete_saeinstance_entry 過早 break 與呼叫點",
-                  "rel_glob": "embedded/**/*.c",
-                  "patterns": [r"delete_saeinstance_entry\s*\(", r"sae_ins\["],
-                  "before": 8, "after": 25,
-              },
-              {
-                  "id": "P7-SAE-COMMIT-SLOT",
-                  "title": "[PiSKuit P7] SAE Commit 建立第二筆實例 / 槽位分配邏輯",
-                  "rel_glob": "embedded/security/sae.c",
-                  "patterns": [r"sae_search_retransmit_instance", r"sae_create_instance", r"sae_auth_req_action", r"sae_handle_auth"],
-                  "before": 8, "after": 35,
-              },
-              {
-                  "id": "P8-CROSS-BSS-ASSOC",
-                  "title": "[PiSKuit P8 / PoC 12] 跨 BSS AssocReq / ReassocReq 未驗證即刪除他 BSS 客戶端",
-                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
-                  "patterns": [r"APPeerAssocReqAction\s*\(", r"APPeerReassocReqAction\s*\(", r"MacTableDeleteEntry", r"PeerAssocReqCmmSanity"],
-                  "before": 10, "after": 25,
-              },
-              {
-                  "id": "RESIDUAL-REASSOC-WIPE",
-                  "title": "[殘存舊洞] 被拒絕的 Re-association 清除已連線客戶端金鑰",
-                  "rel_glob": "embedded/fsm/ap_mgmt_assoc.c",
-                  "patterns": [r"isReassoc", r"WPAStart4WayHS", r"SecConfig.*PMK", r"MLME_SUCCESS"],
-                  "before": 6, "after": 18,
-                  "max_hits": 8,
-              },
-              {
-                  "id": "RESIDUAL-EAPOL-KEYREQ-MIC",
-                  "title": "[殘存舊洞] EAPOL-Key Request 未檢查 MIC",
-                  "rel_glob": "embedded/security/cmm_wpa.c",
-                  "patterns": [r"PeerEapolKeyReq", r"KeyInfo\.Request", r"EAPOL_KEY_REQUEST"],
-                  "before": 10, "after": 35,
-              },
-              {
-                  "id": "RESIDUAL-HT-OP-IE",
-                  "title": "[殘存舊洞 / 7.6.7.3 差異] HT Operation Element 長度檢查",
-                  "rel_glob": "embedded/**/*.c",
-                  "patterns": [r"IE_ADD_HT", r"IE_HT_OP", r"ADD_HT_INFO_IE"],
-                  "before": 6, "after": 16,
-                  "max_hits": 12,
-              },
-              {
-                  "id": "RESIDUAL-FRAG-REASM",
-                  "title": "[殘存舊洞 / 7.6.7.3 差異] 第一分片大於重組緩衝區 (Fragment Reassembly)",
-                  "rel_glob": "embedded/**/*.c",
-                  "patterns": [r"FragFrame", r"MAX_FRAG_SIZE", r"rx_defrag", r"defragment"],
-                  "before": 8, "after": 20,
-                  "max_hits": 10,
-              },
-              {
-                  "id": "RESIDUAL-FT-SUBELEM-MIC",
-                  "title": "[殘存舊洞 / 7.6.7.3 差異] Fast-Roaming (FT) 子元素 / MIC Buffer / FT Relay",
-                  "rel_glob": "embedded/common/ft*.c",
-                  "patterns": [r"FT_ParseFtIE", r"FT_FillFtIeInfo", r"FT_MIC", r"FT_RrbHandler", r"FT_KDP_"],
-                  "before": 6, "after": 25,
-                  "max_hits": 12,
-              },
-              {
-                  "id": "RESIDUAL-AMSDU-TWT-DFS",
-                  "title": "[殘存舊洞] A-MSDU 短子幀 / Broadcast TWT 迴圈 / Radar Report",
-                  "rel_glob": "embedded/**/*.c",
-                  "patterns": [r"deaggregate_amsdu", r"twt_agrt", r"btwt", r"PeerMeasureReportAction", r"RRM_PeerMeasureRepAction"],
-                  "before": 6, "after": 22,
-                  "max_hits": 10,
-              },
+          def extract_c_function(lines, func_name, max_lines=220):
+              """Extract full C function body with exact 1-based line numbers."""
+              pat = re.compile(rf"\b{re.escape(func_name)}\s*\(")
+              start_idx = None
+              for i, line in enumerate(lines):
+                  if pat.search(line) and not line.strip().startswith(("//", "*", "/*")):
+                      # Verify definition (not prototype ending in ';')
+                      window = "".join(lines[i:min(i+8, len(lines))])
+                      semi = window.find(";")
+                      brace = window.find("{")
+                      if brace != -1 and (semi == -1 or brace < semi):
+                          start_idx = max(0, i - 1)
+                          break
+              if start_idx is None:
+                  return None, None, f"[NOT FOUND: {func_name}]\n"
+              depth = 0
+              seen_brace = False
+              end_idx = start_idx
+              for j in range(start_idx, min(len(lines), start_idx + 1200)):
+                  code = re.sub(r'"(?:\\.|[^"\\])*"', '""', lines[j])
+                  for ch in code:
+                      if ch == "{":
+                          depth += 1
+                          seen_brace = True
+                      elif ch == "}":
+                          depth -= 1
+                  end_idx = j
+                  if seen_brace and depth == 0:
+                      break
+              total = end_idx - start_idx + 1
+              out = [f"--- FUNC {func_name} (L{start_idx+1}-L{end_idx+1}, {total} lines) ---\n"]
+              if total <= max_lines:
+                  for k in range(start_idx, end_idx + 1):
+                      out.append(f"{k+1:5d}: {lines[k]}")
+              else:
+                  # Keep full head/tail + security-relevant lines if giant function
+                  out.append(f"[Note: Function is {total} lines (> {max_lines}); printing targeted slices]\n")
+                  for k in range(start_idx, start_idx + 45):
+                      out.append(f"{k+1:5d}: {lines[k]}")
+                  out.append("... [middle truncated; see targeted keyword slices below] ...\n")
+                  for k in range(max(start_idx + 45, end_idx - 35), end_idx + 1):
+                      out.append(f"{k+1:5d}: {lines[k]}")
+              return start_idx + 1, end_idx + 1, "".join(out)
+
+          def extract_keyword_windows(lines, pattern, before=12, after=22, max_hits=10):
+              rx = re.compile(pattern)
+              hits = []
+              for i, line in enumerate(lines):
+                  if rx.search(line):
+                      hits.append(i)
+              if not hits:
+                  return f"[NO MATCH: {pattern}]\n"
+              # Merge overlapping ranges
+              ranges = []
+              for h in hits[:max_hits]:
+                  s = max(0, h - before)
+                  e = min(len(lines) - 1, h + after)
+                  if ranges and s <= ranges[-1][1] + 2:
+                      ranges[-1] = (ranges[-1][0], max(ranges[-1][1], e))
+                  else:
+                      ranges.append((s, e))
+              out = []
+              for s, e in ranges:
+                  out.append(f"--- SLICE L{s+1}-L{e+1} (match: {pattern}) ---\n")
+                  for k in range(s, e + 1):
+                      out.append(f"{k+1:5d}: {lines[k]}")
+              return "".join(out)
+
+          def func_diff_72_vs_73(rel, func_name):
+              l72 = read_lines(R72, rel)
+              l73 = read_lines(R73, rel)
+              if not l72 or not l73:
+                  return f"[{rel}] missing in 7672 or 7673\n"
+              s72, e72, b72 = extract_c_function(l72, func_name, max_lines=1200)
+              s73, e73, b73 = extract_c_function(l73, func_name, max_lines=1200)
+              if s72 is None or s73 is None:
+                  return f"FUNC {func_name}: 7672={s72}-{e72}, 7673={s73}-{e73}\n"
+              raw72 = l72[s72-1:e72]
+              raw73 = l73[s73-1:e73]
+              if raw72 == raw73:
+                  return f"FUNC {func_name}: IDENTICAL BODY | 7672 L{s72}-L{e72} vs 7673 L{s73}-L{e73} (offset {s73-s72:+d})\n"
+              diff = list(difflib.unified_diff(
+                  raw72, raw73,
+                  fromfile=f"7672/{rel}:{func_name}@L{s72}",
+                  tofile=f"7673/{rel}:{func_name}@L{s73}",
+                  n=3
+              ))
+              return f"FUNC {func_name}: DIFFERS | 7672 L{s72}-L{e72} vs 7673 L{s73}-L{e73} (offset {s73-s72:+d})\n" + "".join(diff)
+
+          # Chunked safe writer: guarantees EVERY file <= MAX_FILE_BYTES with EOF marker
+          written_files = []
+
+          def write_chunked(prefix, sections):
+              """sections: list of (title, text)"""
+              overhead = 320  # reserve bytes for header & EOF trailer
+              limit = MAX_FILE_BYTES - overhead
+              chunks = []
+              cur = []
+              cur_len = 0
+
+              def flush():
+                  nonlocal cur, cur_len
+                  if cur:
+                      chunks.append("".join(cur))
+                      cur, cur_len = [], 0
+
+              for title, body in sections:
+                  block = f"\n==================== {title} ====================\n{body}\n"
+                  b_bytes = len(block.encode("utf-8"))
+                  if b_bytes <= limit:
+                      if cur_len + b_bytes > limit:
+                          flush()
+                      cur.append(block)
+                      cur_len += b_bytes
+                  else:
+                      # Split huge block cleanly by lines
+                      flush()
+                      hdr = f"\n==================== {title} (CONTINUED) ====================\n"
+                      part_lines = [f"\n==================== {title} ====================\n"]
+                      part_bytes = len(part_lines[0].encode("utf-8"))
+                      for ln in body.splitlines(True):
+                          lb = len(ln.encode("utf-8"))
+                          if part_bytes + lb > limit:
+                              chunks.append("".join(part_lines))
+                              part_lines = [hdr, ln]
+                              part_bytes = len(hdr.encode("utf-8")) + lb
+                          else:
+                              part_lines.append(ln)
+                              part_bytes += lb
+                      if part_lines:
+                          chunks.append("".join(part_lines))
+              flush()
+
+              total_parts = len(chunks)
+              for idx, content in enumerate(chunks, 1):
+                  fname = f"{prefix}.txt" if total_parts == 1 else f"{prefix}_p{idx}of{total_parts}.txt"
+                  fpath = os.path.join(OUT_DIR, fname)
+                  sha8 = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
+                  line_cnt = content.count("\n") + 2
+                  header = f"=== FILE: {fname} | PART {idx}/{total_parts} | BODY_LINES: {line_cnt} ===\n"
+                  footer = f"\n=== EOF: {fname} | SHA256_8: {sha8} ===\n"
+                  full = header + content + footer
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.write(full)
+                  sz = os.path.getsize(fpath)
+                  written_files.append((fname, sz, full.count("\n"), sha8))
+
+          # ------------------------------------------------------------------
+          # MODULE 1: Patch Coverage Matrix (TW641 SAEnguine + hanwckf + chasey)
+          # ------------------------------------------------------------------
+          VULN_KEYS = [
+              ("P1_AKM_CHECK", r"WPACheckAKM|WPACheckCipher|wpa_rsne_sanity"),
+              ("P2_P5_PMK_SKIP", r"IS_AKM_DPP|IS_AKM_OWE|SecConfig\.PMK"),
+              ("P3_OWE_DH_NULL", r"build_owe_dh_ie|my_pub_key|ec_group"),
+              ("P4_MSG1_OWE_PMKID", r"WPABuildPairMsg1|owe->pmkid"),
+              ("P6_OWE_LOOP", r"ecc_point_find_by_x|owe_process_peer_pubkey"),
+              ("P7_SAE_DEL_BREAK", r"delete_saeinstance_entry|same_mac_ins"),
+              ("P8_CROSS_BSS", r"MacTableDeleteEntry|ap_cmm_peer_assoc_req_action"),
+              ("R1_HT_OP_OVF", r"ht_op|SIZE_ADD_HT_INFO_IE|parse_ht_info_ie"),
+              ("R2_FRAG_REASM", r"FragFrame|RXWISize"),
+              ("R3_KEYREQ_MIC", r"KeyInfo\.Request|WPAGroupRekey|KeyMic"),
+              ("R4_FT_SUBELEM", r"FT_FillFtIeInfo|FT_RrbHandler"),
+              ("R5_REASSOC_WIPE", r"update_associated_mac_entry|PeerReassocReq"),
+              ("R6_AMSDU_TWT_RRM", r"deaggregate_amsdu_announce|RRM_PeerMeasureRepAction|twt"),
           ]
 
-          def scan_tree(label, root_dir):
-              print(f"\n{'#' * 100}")
-              print(f"### AUDIT TARGET: {label} ({root_dir})")
-              print(f"{'#' * 100}")
-              for t in TARGETS:
-                  print(f"\n--- [{t['id']}] {t['title']} ---")
-                  pattern_objs = [re.compile(p) for p in t["patterns"]]
-                  files = sorted(glob.glob(os.path.join(root_dir, t["rel_glob"]), recursive=True))
-                  if not files:
-                      print(f"  [!] 找不到符合路徑: {t['rel_glob']}")
-                      continue
-                  hit_count = 0
-                  max_hits = t.get("max_hits", 20)
-                  for fpath in files:
-                      try:
-                          with open(fpath, "r", errors="replace") as f:
-                              lines = f.readlines()
-                      except Exception as e:
-                          print(f"  [!] 無法讀取 {fpath}: {e}")
-                          continue
-                      rel = os.path.relpath(fpath, root_dir)
-                      matched_ranges = []
-                      for idx, line in enumerate(lines, start=1):
-                          for po in pattern_objs:
-                              if po.search(line):
-                                  start = max(1, idx - t["before"])
-                                  end = min(len(lines), idx + t["after"])
-                                  matched_ranges.append((start, end, idx, po.pattern))
-                                  break
-                      # 合併重疊區間避免洗版
-                      merged = []
-                      for s, e, hit_ln, pat in matched_ranges:
-                          if merged and s <= merged[-1][1] + 2:
-                              ms, me, hits = merged[-1]
-                              hits.append((hit_ln, pat))
-                              merged[-1] = (ms, max(me, e), hits)
-                          else:
-                              merged.append((s, e, [(hit_ln, pat)]))
-                      for s, e, hits in merged:
-                          if hit_count >= max_hits:
-                              break
-                          hit_count += 1
-                          hit_desc = ", ".join([f"L{ln}({pat})" for ln, pat in hits[:5]])
-                          print(f"\n  >>> FILE: {rel} | LINES: L{s}-L{e} | HITS: {hit_desc}")
-                          for ln in range(s, e + 1):
-                              mark = ">>" if any(h[0] == ln for h in hits) else "  "
-                              print(f"  {mark} {ln:5d} | {lines[ln-1].rstrip()}")
-                  if hit_count == 0:
-                      print("  [無命中]")
+          def scan_patch_tree(label, root_dir):
+              patches = sorted(glob.glob(os.path.join(root_dir, "**", "*.patch"), recursive=True))
+              out = [f"Source: {label} | Total .patch files: {len(patches)}\n"]
+              hit_map = {k: [] for k, _ in VULN_KEYS}
+              for p in patches:
+                  rel = os.path.relpath(p, root_dir)
+                  txt = open(p, "r", errors="replace").read()
+                  touched = re.findall(r"^\+\+\+\s+[^\s/]+/(.+)$", txt, flags=re.M)
+                  hunks = re.findall(r"^@@[^@]+@@(.*)$", txt, flags=re.M)
+                  matched_tags = []
+                  for tag, rx in VULN_KEYS:
+                      if re.search(rx, txt):
+                          matched_tags.append(tag)
+                          hit_map[tag].append(rel)
+                  out.append(f"- {rel}\n")
+                  out.append(f"  Files({len(touched)}): {', '.join(touched[:8])}{' ...' if len(touched)>8 else ''}\n")
+                  if matched_tags:
+                      out.append(f"  HITS: {', '.join(matched_tags)}\n")
+                      clean_h = [h.strip() for h in hunks if h.strip()][:6]
+                      if clean_h:
+                          out.append(f"  Hunks: {' | '.join(clean_h)}\n")
+              out.append("\n[Coverage Summary]\n")
+              for tag, files in hit_map.items():
+                  status = f"TOUCHED ({len(files)}): {', '.join(files[:4])}" if files else "NOT TOUCHED"
+                  out.append(f"  {tag:18s}: {status}\n")
+              return "".join(out)
 
-          scan_tree("mt_wifi 7.6.7.2 (20231229-4012a0)", ROOT_7672)
-          scan_tree("mt_wifi 7.6.7.3 (20250408-705eb4)", ROOT_7673)
-          EOF
+          m1_sections = [
+              ("TW641 SAEnguine Repo Patches", scan_patch_tree("TW641 Repo", "work/repos/tw641-saenguine")),
+              ("TW641 Latest Release Extracted Patches", scan_patch_tree("TW641 Release Assets", "work/tw641-release")),
+              ("hanwckf mt_wifi Patches", scan_patch_tree("hanwckf", "work/repos/hanwckf/package/mtk/drivers/mt_wifi")),
+              ("chasey-dev mt_wifi Patches", scan_patch_tree("chasey-dev", "work/repos/chasey/package/mtk/drivers/mt_wifi")),
+          ]
+          write_chunked("01_patch_coverage_matrix", m1_sections)
 
-      - name: "5. Diff 7.6.7.2 vs 7.6.7.3 on Security/Mgmt Files (Find Official 7.6.7.3 Fixes Missing in 7.6.7.2)"
-        run: |
-          python3 - << 'EOF' | tee work/reports/02-diff-7672-vs-7673-security.txt
-          import os, subprocess
-
-          def find_mt_wifi_root(base):
-              for root, dirs, files in os.walk(base):
-                  if "embedded" in dirs and os.path.isdir(os.path.join(root, "embedded", "security")):
-                      return root
-              return base
-
-          R72 = find_mt_wifi_root("work/src-7672")
-          R73 = find_mt_wifi_root("work/src-7673")
-
-          WATCH_FILES = [
+          # ------------------------------------------------------------------
+          # MODULE 2: 7.6.7.2 vs 7.6.7.3 Security-Only Diff (Noise Filtered)
+          # ------------------------------------------------------------------
+          SEC_FILES = [
               "embedded/security/cmm_wpa.c",
               "embedded/security/owe.c",
               "embedded/security/sae.c",
-              "embedded/security/pmf.c",
               "embedded/fsm/ap_mgmt_assoc.c",
               "embedded/fsm/ap_mgmt_auth.c",
-              "embedded/common/cmm_sanity.c",
               "embedded/common/cmm_data.c",
+              "embedded/common/cmm_info_element.c",
               "embedded/common/ft.c",
-              "embedded/common/ft_tlv.c",
-              "embedded/common/ft_iocl.c",
-              "embedded/common/gas.c",
-              "embedded/common/wnm.c",
-              "embedded/common/rrm.c",
-              "embedded/common/rrm_sanity.c",
-              "embedded/common/wsc.c",
-              "embedded/common/wsc_v2.c",
-              "embedded/mgmt/mgmt_entrytb.c",
-              "embedded/mgmt/mgmt_ht.c",
-              "embedded/ap/ap_data.c",
-              "embedded/ap/ap_auth.c",
-              "embedded/ap/ap_assoc.c",
           ]
-
-          print("=" * 100)
-          print("7.6.7.2 vs 7.6.7.3 CRITICAL SECURITY FILE DIFF SUMMARY")
-          print("=" * 100)
-
-          # 先列出整個 embedded/ 差異檔名清單
-          res_all = subprocess.run(
-              ["diff", "-rq", os.path.join(R72, "embedded"), os.path.join(R73, "embedded")],
-              capture_output=True, text=True
-          )
-          print("--- All changed files under embedded/ ---")
-          print(res_all.stdout[:8000])
-
-          print_full = "${{ inputs.print_full_7672_7673_diff }}" == "true"
-          for rel in WATCH_FILES:
-              f72 = os.path.join(R72, rel)
-              f73 = os.path.join(R73, rel)
-              if not (os.path.exists(f72) and os.path.exists(f73)):
+          m2_sections = []
+          for rel in SEC_FILES:
+              l72 = read_lines(R72, rel)
+              l73 = read_lines(R73, rel)
+              if not l72 or not l73:
+                  m2_sections.append((f"DIFF {rel}", "File missing in one version"))
                   continue
-              res = subprocess.run(["diff", "-u", "-p", f72, f73], capture_output=True, text=True)
-              if res.stdout:
-                  lines = res.stdout.splitlines()
-                  print(f"\n>>> DIFF FOUND: {rel} ({len(lines)} diff lines)")
-                  if print_full:
-                      # 若單檔 diff 超過 400 行只印前 400 行於 stdout，完整版仍會存成檔案
-                      for ln in lines[:400]:
-                          print(ln)
-                      if len(lines) > 400:
-                          print(f"... [截斷，完整內容請見 artifact 報告，共 {len(lines)} 行] ...")
+              diff = list(difflib.unified_diff(l72, l73, fromfile=f"7672/{rel}", tofile=f"7673/{rel}", n=2))
+              if not diff:
+                  m2_sections.append((f"DIFF {rel}", "IDENTICAL (0 diff lines)"))
+              elif len(diff) <= 220:
+                  m2_sections.append((f"DIFF {rel} ({len(diff)} lines)", "".join(diff)))
               else:
-                  print(f"[IDENTICAL] {rel}")
-          EOF
+                  # Filter only hunks containing security/boundary keywords
+                  hunks = []
+                  cur_h = []
+                  for ln in diff:
+                      if ln.startswith("@@"):
+                          if cur_h:
+                              hunks.append("".join(cur_h))
+                          cur_h = [ln]
+                      elif cur_h:
+                          cur_h.append(ln)
+                  if cur_h:
+                      hunks.append("".join(cur_h))
+                  kw = re.compile(r"AKM|OWE|SAE|PMK|MIC|EAPOL|Frag|ht_op|Len|len|size|NULL|MacTable|KeyInfo|FT_|amsdu|TWT|RRM|Auth|Assoc", re.I)
+                  kept = [h for h in hunks if kw.search(h)]
+                  summary = f"Total diff lines: {len(diff)}, Total hunks: {len(hunks)}, Security-relevant hunks kept: {len(kept)}\n"
+                  m2_sections.append((f"DIFF {rel} (Filtered)", summary + "".join(kept[:18])))
+          write_chunked("02_diff_7672_vs_7673_security", m2_sections)
 
-      - name: "6. Inspect chasey-dev & hanwckf patches-7673 Folders for PiSKuit / SAEnguine Fixes"
-        run: |
-          python3 - << 'EOF' | tee work/reports/03-community-patches-7673-audit.txt
-          import os, re, glob
-
-          KEYWORDS = [
-              "WPACheckAKM", "AKMMap", "build_owe_dh_ie", "owe_dh_ie", "ecc_point_find_by_x",
-              "WPABuildPairMsg1", "delete_saeinstance_entry", "sae_ins", "SAE_ACCEPTED",
-              "PMK", "APPeerAssocReqAction", "APPeerReassocReqAction", "MacTableDeleteEntry",
-              "PeerAssocReqCmmSanity", "PeerEapolKeyReq", "KeyInfo", "PMF", "SaQuery",
-              "WscConfMode", "get_random_bytes", "GAS", "FT_ParseFtIE", "FragFrame",
-              "IE_ADD_HT", "IS_AKM_DPP", "IS_AKM_OWE", "IS_AKM_SAE", "btwt", "twt"
+          # ------------------------------------------------------------------
+          # MODULE 3: PiSKuit Core Functions (7.6.7.2 Full + 7.6.7.3 Diff/Offset)
+          # ------------------------------------------------------------------
+          PISKUIT_FUNCS = [
+              ("embedded/security/cmm_wpa.c", "WPACheckCipher", 150),
+              ("embedded/security/cmm_wpa.c", "WPACheckAKM", 180),
+              ("embedded/security/cmm_wpa.c", "wpa_rsne_sanity", 180),
+              ("embedded/security/cmm_wpa.c", "WPABuildPairMsg1", 230),
+              ("embedded/security/owe.c", "owe_process_peer_pubkey", 120),
+              ("embedded/security/owe.c", "build_owe_dh_ie", 90),
+              ("embedded/security/owe.c", "owe_pmkid_ecdh_process", 140),
+              ("embedded/security/sae.c", "delete_saeinstance_entry", 60),
+              ("embedded/security/sae.c", "delete_sae_instance", 100),
           ]
-          KW_RE = re.compile("|".join(re.escape(k) for k in KEYWORDS))
+          m3_sections = []
+          for rel, fn, lim in PISKUIT_FUNCS:
+              l72 = read_lines(R72, rel)
+              _, _, body72 = extract_c_function(l72, fn, max_lines=lim)
+              d73 = func_diff_72_vs_73(rel, fn)
+              m3_sections.append((f"{rel} :: {fn}", body72 + "\n[7.6.7.3 Check]\n" + d73))
 
-          def audit_patch_repo(repo_name, base_dir):
-              print("\n" + "#" * 100)
-              print(f"### COMMUNITY PATCH AUDIT: {repo_name}")
-              print("#" * 100)
-              patch_dirs = sorted(glob.glob(os.path.join(base_dir, "**/patches*"), recursive=True))
-              if not patch_dirs:
-                  print(f"  [!] 找不到任何 patches* 資料夾於 {base_dir}")
-                  return
-              for pdir in patch_dirs:
-                  if not os.path.isdir(pdir):
-                      continue
-                  patches = sorted(glob.glob(os.path.join(pdir, "*.patch")))
-                  print(f"\n=== Directory: {os.path.relpath(pdir, base_dir)} ({len(patches)} patch files) ===")
-                  for p in patches:
-                      print(f"  - {os.path.basename(p)}")
+          # Also add targeted slices in sae.c (same_mac_ins) & cmm_wpa.c (WPACheckAKM callers & KeyInfo.Request)
+          m3_sections.append(("sae.c :: same_mac_ins slices (7672)",
+              extract_keyword_windows(read_lines(R72, "embedded/security/sae.c"), r"same_mac_ins", before=10, after=18)))
+          m3_sections.append(("cmm_wpa.c :: WPACheckAKM callers & KeyInfo.Request (7672)",
+              extract_keyword_windows(read_lines(R72, "embedded/security/cmm_wpa.c"), r"WPACheckAKM|KeyInfo\.Request|WPAGroupRekey", before=10, after=22)))
+          write_chunked("03_piskuit_wpa_owe_sae", m3_sections)
 
-                  print("\n--- Keyword Hits Inside Each Patch ---")
-                  print_full = "${{ inputs.print_full_chasey_matches }}" == "true"
-                  for p in patches:
-                      with open(p, "r", errors="replace") as f:
-                          lines = f.readlines()
-                      # 按檔案與 hunk 切分
-                      cur_file = "(header)"
-                      cur_hunk = ""
-                      hunks = []
-                      buf = []
-                      hunk_start_ln = 1
-                      for idx, line in enumerate(lines, start=1):
-                          if line.startswith("+++ "):
-                              cur_file = line.strip()
-                          elif line.startswith("@@ "):
-                              if buf:
-                                  hunks.append((cur_file, cur_hunk, hunk_start_ln, idx - 1, buf))
-                              cur_hunk = line.strip()
-                              hunk_start_ln = idx
-                              buf = [line]
-                          else:
-                              if cur_hunk:
-                                  buf.append(line)
-                      if buf:
-                          hunks.append((cur_file, cur_hunk, hunk_start_ln, len(lines), buf))
+          # ------------------------------------------------------------------
+          # MODULE 4: Assoc / Auth / Residual Protocol Slices (7.6.7.2 + 7.6.7.3 Offsets)
+          # ------------------------------------------------------------------
+          m4_sections = []
+          assoc72 = read_lines(R72, "embedded/fsm/ap_mgmt_assoc.c")
+          assoc73 = read_lines(R73, "embedded/fsm/ap_mgmt_assoc.c")
+          m4_sections.append(("ap_mgmt_assoc.c :: P8 Cross-BSS / P2-P5 PMK-OWE / R1 HT-Op (7672)",
+              extract_keyword_windows(assoc72, r"MacTableDeleteEntry|build_owe_dh_ie|IS_AKM_OWE|IS_AKM_DPP|ht_op", before=12, after=20, max_hits=14)))
+          m4_sections.append(("ap_mgmt_assoc.c :: update_associated_mac_entry Security/Key Reset (7672)",
+              extract_keyword_windows(assoc72, r"update_associated_mac_entry|SecConfig\.PMK|RSN_IE|WPAStart4WayHS|APBuildAssociation", before=8, after=18, max_hits=10)))
+          m4_sections.append(("ap_mgmt_assoc.c :: 7673 Key Line-Number Anchors",
+              "\n".join(f"L{i+1}: {ln.rstrip()}" for i, ln in enumerate(assoc73)
+                        if re.search(r"MacTableDeleteEntry|build_owe_dh_ie|IS_AKM_DPP|cmm_ies\.ht_op|SecConfig\.PMK", ln))))
 
-                      matched_hunks = []
-                      for cfile, chunk, s_ln, e_ln, hlines in hunks:
-                          text = "".join(hlines)
-                          found = sorted(set(KW_RE.findall(text)))
-                          if found:
-                              matched_hunks.append((cfile, chunk, s_ln, e_ln, found, hlines))
+          auth72 = read_lines(R72, "embedded/fsm/ap_mgmt_auth.c")
+          if auth72:
+              m4_sections.append(("ap_mgmt_auth.c :: Cross-BSS / MacTableDeleteEntry Roaming Check (7672)",
+                  extract_keyword_windows(auth72, r"MacTableDeleteEntry|MacTableLookup|wdev", before=10, after=18, max_hits=8)))
 
-                      if matched_hunks:
-                          print(f"\n>>> PATCH FILE: {os.path.basename(p)} (共 {len(matched_hunks)} 個相關 hunk)")
-                          for cfile, chunk, s_ln, e_ln, found, hlines in matched_hunks:
-                              print(f"    Target: {cfile} | Patch Lines: L{s_ln}-L{e_ln} | Hunk: {chunk}")
-                              print(f"    Keywords: {', '.join(found)}")
-                              if print_full:
-                                  for offset, hl in enumerate(hlines[:80]):
-                                      print(f"      {s_ln + offset:5d} | {hl.rstrip()}")
-                                  if len(hlines) > 80:
-                                      print(f"      ... [此 hunk 超過 80 行，共 {len(hlines)} 行] ...")
+          data72 = read_lines(R72, "embedded/common/cmm_data.c")
+          m4_sections.append(("cmm_data.c :: FragFrame Reassembly & deaggregate_amsdu_announce (7672)",
+              extract_keyword_windows(data72, r"FragFrame\.RxSize|deaggregate_amsdu_announce", before=8, after=32, max_hits=6)))
 
-          audit_patch_repo("chasey-dev/immortalwrt-mt798x-rebase", "work/chasey")
-          audit_patch_repo("hanwckf/immortalwrt-mt798x", "work/hanwckf")
-          EOF
+          ft72 = read_lines(R72, "embedded/common/ft.c")
+          if ft72:
+              _, _, ft_fill = extract_c_function(ft72, "FT_FillFtIeInfo", max_lines=140)
+              _, _, ft_rrb = extract_c_function(ft72, "FT_RrbHandler", max_lines=140)
+              m4_sections.append(("ft.c :: FT_FillFtIeInfo & FT_RrbHandler (7672)", ft_fill + "\n" + ft_rrb))
 
-      - name: "7. Upload Full Audit Reports as Artifact"
+          write_chunked("04_assoc_auth_residual", m4_sections)
+
+          # ------------------------------------------------------------------
+          # Build Batch Upload Guide (enforcing <= MAX_BATCH_BYTES and <= 4 files)
+          # ------------------------------------------------------------------
+          batches = []
+          cur_b, cur_sz = [], 0
+          for item in written_files:
+              fname, sz, lines_n, sha8 = item
+              if sz > MAX_FILE_BYTES:
+                  raise SystemExit(f"SAFETY GUARD VIOLATION: {fname} is {sz} bytes > {MAX_FILE_BYTES}")
+              if cur_b and (len(cur_b) >= MAX_BATCH_FILES or cur_sz + sz > MAX_BATCH_BYTES):
+                  batches.append((cur_b, cur_sz))
+                  cur_b, cur_sz = [], 0
+              cur_b.append(item)
+              cur_sz += sz
+          if cur_b:
+              batches.append((cur_b, cur_sz))
+
+          guide = [
+              "=== SAFE UPLOAD GUIDE (HARD GUARDRAILS VERIFIED) ===",
+              f"Policy: <= {MAX_FILE_BYTES//1024} KB/file | <= {MAX_BATCH_BYTES//1024} KB/batch | <= {MAX_BATCH_FILES} files/batch",
+              f"Total generated files: {len(written_files)} | Total upload batches: {len(batches)}",
+              ""
+          ]
+          for bi, (items, bsz) in enumerate(batches, 1):
+              guide.append(f"## Batch {bi} ({len(items)} files, {bsz/1024:.1f} KB total):")
+              for fname, sz, lines_n, sha8 in items:
+                  guide.append(f"  - {fname:40s} | {sz/1024:5.1f} KB | {lines_n:4d} lines | EOF_SHA8={sha8}")
+              guide.append("")
+          guide.append("=== EOF: 00_UPLOAD_GUIDE.txt ===")
+
+          guide_text = "\n".join(guide) + "\n"
+          with open(os.path.join(OUT_DIR, "00_UPLOAD_GUIDE.txt"), "w", encoding="utf-8") as f:
+              f.write(guide_text)
+          print(guide_text)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("```text\n" + guide_text + "```\n")
+          PYEOF
+          python3 work/audit_safe_export.py
+
+      - name: Upload Safe-Bounded Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mt-wifi-7672-7673-piskuit-audit-reports
-          path: work/reports/*.txt
+          name: piskuit-audit-safe-chunks
+          path: work/out/*.txt
           retention-days: 14
