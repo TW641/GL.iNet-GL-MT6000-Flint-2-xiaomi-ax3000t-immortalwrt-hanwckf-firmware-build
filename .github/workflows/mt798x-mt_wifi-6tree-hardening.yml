@@ -34,14 +34,14 @@ jobs:
 
           REPOS = {
               "hanwckf":    "https://github.com/hanwckf/immortalwrt-mt798x.git",
-              "yuzhii0718": "https://github.com/yuzhii0718/immortalwrt-mt798x.git",
-              "chasey":     "https://github.com/chasey-dev/immortalwrt-mt798x.git",
+              "yuzhii0718": "https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf.git",
+              "chasey":     "https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git",
           }
 
           GITHUB_SLUGS = {
               "hanwckf":    "hanwckf/immortalwrt-mt798x",
-              "yuzhii0718": "yuzhii0718/immortalwrt-mt798x",
-              "chasey":     "chasey-dev/immortalwrt-mt798x",
+              "yuzhii0718": "Yuzhii0718/immortalwrt-mt798x-hanwckf",
+              "chasey":     "chasey-dev/immortalwrt-mt798x-rebase",
           }
 
           for d in ["work/repos", "work/tarballs", "work/src_cache", "work/patched",
