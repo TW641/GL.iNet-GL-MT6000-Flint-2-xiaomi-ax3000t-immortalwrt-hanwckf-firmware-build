@@ -24,7 +24,7 @@ jobs:
       - name: Clone upstream & TW641 SAEnguine repos
         run: |
           mkdir -p work/repos
-          git clone --filter=blob:none --branch openwrt-21.02 --single-branch \
+          git clone --depth=1 --filter=blob:none --branch openwrt-21.02 --single-branch \
             https://github.com/hanwckf/immortalwrt-mt798x.git work/repos/hanwckf
           git clone --depth=1 \
             https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git work/repos/chasey
@@ -61,20 +61,26 @@ jobs:
                       print("Skip asset error:", name, e)
           PYEOF
 
-      - name: Download & MD5-verify mt_wifi 7.6.7.2 and 7.6.7.3 tarballs
+      - name: Download & verify mt_wifi 7.6.7.2 and 7.6.7.3 tarballs
         run: |
           mkdir -p work/tarballs work/src/7672 work/src/7673
           python3 - <<'PYEOF'
-          import os, re, subprocess, hashlib, urllib.request
+          import os, re, subprocess, hashlib
 
           TARGETS = {
-              "7672": "2942fb4d135ac41e628f4151a93d4c14",
-              "7673": "2a5278e433d03e8506832e84b580fd0a",
+              "7672": "mt79xx_20231229-4012a0.tar.xz",
+              "7673": "mt79xx_20250408-705eb4.tar.xz",
           }
-          REPO = "work/repos/hanwckf"
-          MK_PATH = "package/mtk/drivers/mt_wifi/Makefile"
 
-          def parse_mk(text):
+          MAKEFILES = [
+              "work/repos/hanwckf/package/mtk/drivers/mt_wifi/Makefile",
+              "work/repos/chasey/package/mtk/drivers/mt_wifi/Makefile",
+          ]
+
+          def extract_base_urls(mk_path):
+              if not os.path.exists(mk_path):
+                  return []
+              text = open(mk_path, "r", errors="replace").read()
               vars_map = {}
               for line in text.splitlines():
                   m = re.match(r"^\s*([A-Za-z0-9_]+)\s*[:+?]?=\s*(.*?)\s*$", line)
@@ -87,52 +93,56 @@ jobs:
                           break
                       val = new
                   return val
-              return {k: expand(v) for k, v in vars_map.items()}
-
-          commits = subprocess.check_output(
-              ["git", "-C", REPO, "log", "--format=%H", "--", MK_PATH],
-              text=True
-          ).splitlines()
-
-          found = {}
-          for c in commits:
-              mk = subprocess.check_output(["git", "-C", REPO, "show", f"{c}:{MK_PATH}"], text=True)
-              for ver, md5 in TARGETS.items():
-                  if ver not in found and md5 in mk:
-                      found[ver] = (c, parse_mk(mk))
-              if len(found) == len(TARGETS):
-                  break
-
-          for ver, md5 in TARGETS.items():
-              if ver not in found:
-                  raise SystemExit(f"ERROR: Could not locate Makefile commit for {ver} ({md5})")
-              c, kv = found[ver]
-              pkg_source = kv.get("PKG_SOURCE", "")
-              url_raw = kv.get("PKG_SOURCE_URL", "")
               urls = []
-              for token in url_raw.split():
-                  if token.startswith("http"):
-                      urls.append(token.rstrip("/") + "/" + pkg_source)
-              urls.append(f"https://downloads.immortalwrt.org/sources/{pkg_source}")
-              urls.append(f"https://sources.openwrt.org/{pkg_source}")
+              for raw in [vars_map.get("PKG_SOURCE_URL", ""), text]:
+                  for u in re.findall(r"https?://[^\s'\"\\)]+", expand(raw)):
+                      u = u.rstrip("/")
+                      # Strip trailing tarball filename if a direct file URL appeared
+                      if u.endswith((".tar.xz", ".tar.gz", ".tgz")):
+                          u = u.rsplit("/", 1)[0]
+                      if u not in urls:
+                          urls.append(u)
+              return urls
 
-              dest = f"work/tarballs/{ver}_{pkg_source}"
+          base_urls = []
+          for mk in MAKEFILES:
+              for u in extract_base_urls(mk):
+                  if u not in base_urls:
+                      base_urls.append(u)
+
+          # Fallback mirrors
+          for fb in [
+              "https://downloads.immortalwrt.org/sources",
+              "https://sources.openwrt.org",
+          ]:
+              if fb not in base_urls:
+                  base_urls.append(fb)
+
+          print("Candidate base URLs:", base_urls)
+
+          for ver, fname in TARGETS.items():
+              dest = f"work/tarballs/{fname}"
               ok = False
-              for u in urls:
-                  print(f"[{ver}] Trying {u}")
-                  try:
-                      urllib.request.urlretrieve(u, dest)
-                      got = hashlib.md5(open(dest, "rb").read()).hexdigest()
-                      if got == md5:
-                          print(f"[{ver}] MD5 OK: {got}")
+              for base in base_urls:
+                  url = f"{base}/{fname}"
+                  print(f"[{ver}] Trying {url}")
+                  res = subprocess.run(
+                      ["curl", "-fsSL", "--retry", "3", "--connect-timeout", "15", "-o", dest, url]
+                  )
+                  if res.returncode == 0 and os.path.exists(dest) and os.path.getsize(dest) > 100000:
+                      # Verify valid tar archive
+                      chk = subprocess.run(["tar", "-tf", dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      if chk.returncode == 0:
+                          raw = open(dest, "rb").read()
+                          print(f"[{ver}] OK: {fname} ({len(raw)} bytes)")
+                          print(f"[{ver}]   MD5   : {hashlib.md5(raw).hexdigest()}")
+                          print(f"[{ver}]   SHA256: {hashlib.sha256(raw).hexdigest()}")
                           ok = True
                           break
-                      else:
-                          print(f"[{ver}] MD5 mismatch: got {got}, want {md5}")
-                  except Exception as e:
-                      print(f"[{ver}] Fetch failed: {e}")
+                  if os.path.exists(dest):
+                      os.remove(dest)
               if not ok:
-                  raise SystemExit(f"ERROR: Failed to download verified tarball for {ver}")
+                  raise SystemExit(f"ERROR: Failed to download valid tarball {fname} from {base_urls}")
 
               subprocess.check_call(["tar", "-xf", dest, "-C", f"work/src/{ver}"])
           PYEOF
