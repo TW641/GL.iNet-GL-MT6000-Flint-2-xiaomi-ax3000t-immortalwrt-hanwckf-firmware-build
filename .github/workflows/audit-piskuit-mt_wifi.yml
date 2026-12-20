@@ -2763,6 +2763,143 @@ jobs:
             work/out/00_UPLOAD_GUIDE_09.txt
           retention-days: 7
       
+      - name: Extract final 6 micro-anchors
+        shell: bash
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, hashlib
+
+          ROOTS = {t: f"src/{t}/package/mtk/drivers/mt_wifi/src/mt_wifi" for t in ["h72","y72","c72","h73","y73","c73"]}
+          out = []
+
+          def read_lines(tree, rel):
+              p = os.path.join(ROOTS[tree], rel)
+              if not os.path.isfile(p):
+                  return None
+              with open(p, "r", encoding="utf-8", errors="replace") as f:
+                  return f.readlines()
+
+          def dump_range(tag, trees, rel, s, e):
+              out.append(f"\n## [{tag}] {rel} L{s}-L{e}")
+              seen = {}
+              for t in trees:
+                  ls = read_lines(t, rel)
+                  if not ls:
+                      out.append(f"[MISSING] {t}:{rel}")
+                      continue
+                  a = max(1, s); b = min(len(ls), e)
+                  chunk = "".join(ls[a-1:b])
+                  h = hashlib.sha256(chunk.encode()).hexdigest()[:8]
+                  if h in seen:
+                      out.append(f"[IDENTICAL] {t}:{rel} L{a}-L{b} sha8={h} (== {seen[h]})")
+                  else:
+                      seen[h] = f"{t}:{rel} L{a}-L{b}"
+                      out.append(f"[UNIQUE] {t}:{rel} L{a}-L{b} sha8={h}")
+                      for idx in range(a, b+1):
+                          out.append(f"{idx:5d}: {ls[idx-1].rstrip()}")
+
+          def dump_regex(tag, trees, rel, pat, before, after, max_hits=3):
+              out.append(f"\n## [{tag}] {rel} | REGEX: {pat}")
+              rx = re.compile(pat)
+              seen = {}
+              for t in trees:
+                  ls = read_lines(t, rel)
+                  if not ls:
+                      out.append(f"[MISSING] {t}:{rel}")
+                      continue
+                  hits = [i+1 for i, l in enumerate(ls) if rx.search(l)][:max_hits]
+                  if not hits:
+                      out.append(f"[NO_MATCH] {t}:{rel}")
+                      continue
+                  for hi, ln in enumerate(hits):
+                      a = max(1, ln - before); b = min(len(ls), ln + after)
+                      chunk = "".join(ls[a-1:b])
+                      h = hashlib.sha256(chunk.encode()).hexdigest()[:8]
+                      if h in seen:
+                          out.append(f"[IDENTICAL] {t}:{rel}#{hi} L{a}-L{b} sha8={h} (== {seen[h]})")
+                      else:
+                          seen[h] = f"{t}:{rel}#{hi} L{a}-L{b}"
+                          out.append(f"[UNIQUE] {t}:{rel}#{hi} L{a}-L{b} sha8={h}")
+                          for idx in range(a, b+1):
+                              out.append(f"{idx:5d}: {ls[idx-1].rstrip()}")
+
+          def grep_dir(tag, trees, subdir, pat, ctx=3):
+              out.append(f"\n## [{tag}] DIR={subdir} | REGEX: {pat}")
+              rx = re.compile(pat)
+              for t in trees:
+                  base = os.path.join(ROOTS[t], subdir)
+                  found = False
+                  for r, _, fs in os.walk(base):
+                      for fn in sorted(fs):
+                          if not fn.endswith((".c", ".h")): continue
+                          fp = os.path.join(r, fn)
+                          rel = os.path.relpath(fp, ROOTS[t])
+                          with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                              ls = f.readlines()
+                          for i, l in enumerate(ls):
+                              if rx.search(l):
+                                  found = True
+                                  a = max(1, i+1-ctx); b = min(len(ls), i+1+ctx)
+                                  out.append(f"[HIT] {t}:{rel} L{a}-L{b}")
+                                  for idx in range(a, b+1):
+                                      out.append(f"{idx:5d}: {ls[idx-1].rstrip()}")
+                  if not found:
+                      out.append(f"[NO_MATCH] {t}:{subdir}")
+
+          # B1: ft.c parse_ft_ie + FT_FillFtIeInfo tail + FT_AuthConfirmHandler outer result..return
+          dump_regex("B1.1", ["h72","h73","c73"], "embedded/common/ft.c", r"parse_ft_ie\s*\(", 2, 45, 2)
+          dump_range("B1.2", ["h72","h73","c73"], "embedded/common/ft.c", 2555, 2675)
+          dump_regex("B1.3", ["h72","h73","c73"], "embedded/common/ft.c", r"FT_AuthConfirmHandler\s*\(", 2, 95, 2)
+
+          # B2: cmm_wpa.c WPAStart4WayHS real signature/callers
+          dump_regex("B2", ["h72","h73","c73"], "embedded/security/cmm_wpa.c", r"WPAStart4WayHS\s*\(", 3, 45, 3)
+
+          # B3: cmm_wpa_adhoc.c function signature around L192 & Adhoc_WpaEAPOLKeyAction tail
+          dump_range("B3.1", ["h72","c73"], "embedded/security/cmm_wpa_adhoc.c", 150, 215)
+          dump_range("B3.2", ["h72","c73"], "embedded/security/cmm_wpa_adhoc.c", 275, 345)
+
+          # B4: IE_LISTS rsnxe_ie field + c73 prev struct/init + h72/h73 LabelOK
+          grep_dir("B4.1", ["h72","c73"], "embedded/include", r"rsnxe_ie\s*\[", 3)
+          dump_range("B4.2", ["c73"], "embedded/ap/ap_mgmt_assoc.c", 1590, 1630)
+          dump_range("B4.3", ["c73"], "embedded/ap/ap_mgmt_assoc.c", 2065, 2125)
+          dump_regex("B4.4", ["h72","h73"], "embedded/ap/ap_mgmt_assoc.c", r"^\s*LabelOK\s*:", 15, 35, 2)
+
+          # B5: ap_data.c / sta_data.c local decls (bFragment/pFragment)
+          dump_regex("B5.1", ["h72","h73","c73"], "embedded/ap/ap_data.c", r"bFragment\s*=|pFragment\s*=", 15, 10, 4)
+          dump_regex("B5.2", ["h72","h73","c73"], "embedded/sta/sta_data.c", r"bFragment\s*=|pFragment\s*=", 15, 10, 4)
+
+          # B6: c73 SAE cleanup location
+          grep_dir("B6", ["c73"], "embedded", r"delete_saeinstance_entry|sae_instance_del", 4)
+
+          body = "\n".join(out).lstrip("\n") + "\n"
+          lines = body.splitlines()
+          max_bytes = 24000
+          parts, cur, cur_b = [], [], 0
+          for ln in lines:
+              b = len((ln + "\n").encode())
+              if cur and cur_b + b > max_bytes:
+                  parts.append(cur); cur = []; cur_b = 0
+              cur.append(ln); cur_b += b
+          if cur: parts.append(cur)
+
+          os.makedirs("out_10", exist_ok=True)
+          total = len(parts)
+          for i, pl in enumerate(parts, 1):
+              pbody = "\n".join(pl) + "\n"
+              sha8 = hashlib.sha256(pbody.encode()).hexdigest()[:8]
+              fn = f"10_last_micro_anchors_p{i}of{total}.txt"
+              full = f"=== FILE: {fn} | PART {i}/{total} | BODY_LINES: {len(pl)} ===\n{pbody}=== EOF: {fn} | SHA256_8: {sha8} ===\n"
+              with open(os.path.join("out_10", fn), "w", encoding="utf-8") as f:
+                  f.write(full)
+              print(f"- {fn} | bytes={len(full.encode())} | BODY_LINES={len(pl)} | EOF_SHA8={sha8}")
+          PYEOF
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 10_last_micro_anchors
+          path: out_10/
+      
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
