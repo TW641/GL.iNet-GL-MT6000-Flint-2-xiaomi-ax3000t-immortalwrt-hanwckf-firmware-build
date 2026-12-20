@@ -1,21 +1,39 @@
 #!/usr/bin/env python3
 """
-Step 15: Collect remaining verbatim anchors & cross-tree diffs for M4 Part B and M6.
+Step 15 (v2): Collect remaining verbatim anchors & cross-tree diffs for M4 Part B and M6.
 Zero external dependencies (Python 3 stdlib only).
+
+Tree discovery order:
+  1. Explicit CLI flags (--h72 .. --c73) or env vars (TREE_H72 .. TREE_C73)
+  2. Auto-inherit exact tree paths from sibling 14_m5_m6_final_gaps.py (or earlier 1[0-4]_*.py)
+  3. Deep filesystem scan (depth <= 12) across --root, GITHUB_WORKSPACE, RUNNER_TEMP, /tmp
+     matching embedded/common/ft.c by token (h72/y72/c72/h73/y73/c73) or vendor+version name
 """
 
 import argparse
+import ast
 import difflib
 import hashlib
+import importlib.util
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 TREES = ["h72", "y72", "c72", "h73", "y73", "c73"]
 PREFIX = "15_m4b_m6_final_gaps"
 MAX_PART_BYTES = 42000
+SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    "node_modules",
+    "out_14",
+    "out_15",
+    "out_step15",
+}
 
 
 def sha8(text: str) -> str:
@@ -28,21 +46,27 @@ def is_driver_root(p: Path) -> bool:
     ).is_file()
 
 
-def resolve_tree_root(base: Path) -> Optional[Path]:
-    if not base.is_dir():
+def resolve_tree_root(base: Path, max_depth: int = 12) -> Optional[Path]:
+    try:
+        if not base.is_dir():
+            return None
+    except OSError:
         return None
     if is_driver_root(base):
-        return base
+        return base.resolve()
     candidates: List[Path] = []
-    for root, dirs, _ in os.walk(base):
-        rel_depth = len(Path(root).relative_to(base).parts)
-        if rel_depth > 4:
+    for root, dirs, _ in os.walk(base, followlinks=False):
+        try:
+            rel_depth = len(Path(root).relative_to(base).parts)
+        except ValueError:
+            rel_depth = max_depth + 1
+        if rel_depth > max_depth:
             dirs[:] = []
             continue
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
         rp = Path(root)
         if is_driver_root(rp):
-            candidates.append(rp)
+            candidates.append(rp.resolve())
             dirs[:] = []
     if candidates:
         candidates.sort(key=lambda x: len(x.parts))
@@ -50,41 +74,251 @@ def resolve_tree_root(base: Path) -> Optional[Path]:
     return None
 
 
-def discover_trees(cli_map: Dict[str, Optional[str]], search_root: Path) -> Dict[str, Optional[Path]]:
-    resolved: Dict[str, Optional[Path]] = {}
+def _is_safe_to_import(py_path: Path) -> bool:
+    """Return True if executing module top-level has no side-effect function calls."""
+    try:
+        src = py_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(py_path))
+    except Exception:
+        return False
+
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        if isinstance(node, ast.If):
+            t = node.test
+            if (
+                isinstance(t, ast.Compare)
+                and isinstance(t.left, ast.Name)
+                and t.left.id == "__name__"
+            ):
+                continue
+            return False
+        return False
+    return True
+
+
+def _extract_trees_from_prior_script(py_path: Path) -> Dict[str, Path]:
+    """Try to extract the 6-tree mapping from an earlier working script (e.g. 14_m5_m6_final_gaps.py)."""
+    found: Dict[str, Path] = {}
+    if not py_path.is_file():
+        return found
+
+    # Attempt 1: safe module import if top-level is side-effect free
+    if _is_safe_to_import(py_path):
+        try:
+            spec = importlib.util.spec_from_file_location("_prior_collector", str(py_path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                for _, val in vars(mod).items():
+                    if isinstance(val, dict):
+                        keys_lower = {str(k).lower(): k for k in val.keys()}
+                        if all(t in keys_lower for t in TREES):
+                            for t in TREES:
+                                v = val[keys_lower[t]]
+                                if isinstance(v, (str, os.PathLike)):
+                                    r = resolve_tree_root(Path(v))
+                                    if r is not None:
+                                        found[t] = r
+                            if len(found) == len(TREES):
+                                return found
+                for fn_name in ("discover_trees", "get_trees", "find_trees", "load_trees", "resolve_trees"):
+                    fn = getattr(mod, fn_name, None)
+                    if callable(fn):
+                        try:
+                            res = fn()
+                            if isinstance(res, dict):
+                                for t in TREES:
+                                    v = res.get(t)
+                                    if isinstance(v, (str, os.PathLike)):
+                                        r = resolve_tree_root(Path(v))
+                                        if r is not None:
+                                            found[t] = r
+                                if len(found) == len(TREES):
+                                    return found
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    # Attempt 2: static AST extraction of dict literals mapping h72..c73 -> path strings
+    try:
+        src = py_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(py_path))
+        base_dirs = [Path.cwd(), py_path.parent]
+        ws = os.environ.get("GITHUB_WORKSPACE")
+        if ws:
+            base_dirs.append(Path(ws))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                for k_node, v_node in zip(node.keys, node.values):
+                    if (
+                        isinstance(k_node, ast.Constant)
+                        and isinstance(k_node.value, str)
+                        and k_node.value.lower() in TREES
+                        and isinstance(v_node, ast.Constant)
+                        and isinstance(v_node.value, str)
+                    ):
+                        t = k_node.value.lower()
+                        raw_p = Path(os.path.expandvars(v_node.value))
+                        candidates = [raw_p] if raw_p.is_absolute() else [bd / raw_p for bd in base_dirs]
+                        for c in candidates:
+                            r = resolve_tree_root(c)
+                            if r is not None:
+                                found[t] = r
+                                break
+    except Exception:
+        pass
+
+    return found
+
+
+def _classify_driver_path(p: Path) -> Optional[str]:
+    """Classify a discovered driver root path into one of h72/y72/c72/h73/y73/c73."""
+    s = p.as_posix().lower()
+    for t in TREES:
+        if re.search(rf"(^|[^a-z0-9]){t}([^a-z0-9]|$)", s):
+            return t
+
+    ver = None
+    if re.search(r"7[\._-]?6[\._-]?7[\._-]?2|(^|[^0-9])7672([^0-9]|$)", s):
+        ver = "72"
+    elif re.search(r"7[\._-]?6[\._-]?7[\._-]?3|(^|[^0-9])7673([^0-9]|$)", s):
+        ver = "73"
+
+    vendor = None
+    if re.search(r"hanwckf|immortalwrt[-_]?mt798x|padavanonly", s):
+        vendor = "h"
+    elif re.search(r"yuzhii|yu7[23]", s):
+        vendor = "y"
+    elif re.search(r"coolsnowwolf|lede|csw", s):
+        vendor = "c"
+
+    if vendor and ver:
+        return f"{vendor}{ver}"
+    return None
+
+
+def _scan_all_driver_roots(roots_to_scan: List[Path], max_depth: int = 12) -> List[Path]:
+    found: List[Path] = []
+    seen_real: Set[Path] = set()
+    for base in roots_to_scan:
+        try:
+            if not base.is_dir():
+                continue
+            base_res = base.resolve()
+        except OSError:
+            continue
+        for root, dirs, _ in os.walk(base_res, followlinks=False):
+            try:
+                rel_depth = len(Path(root).relative_to(base_res).parts)
+            except ValueError:
+                rel_depth = max_depth + 1
+            if rel_depth > max_depth:
+                dirs[:] = []
+                continue
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and d not in SKIP_DIRS
+                and not d.startswith("systemd-")
+            ]
+            rp = Path(root)
+            if is_driver_root(rp):
+                res = rp.resolve()
+                if res not in seen_real:
+                    seen_real.add(res)
+                    found.append(res)
+                dirs[:] = []
+    return found
+
+
+def discover_trees(
+    cli_map: Dict[str, Optional[str]], search_root: Path
+) -> Tuple[Dict[str, Optional[Path]], List[str]]:
+    notes: List[str] = []
+    resolved: Dict[str, Optional[Path]] = {t: None for t in TREES}
+
+    # Layer 1: CLI / env vars
     for t in TREES:
         raw = cli_map.get(t) or os.environ.get(f"TREE_{t.upper()}")
         if raw:
-            resolved[t] = resolve_tree_root(Path(raw))
-            continue
-        found = None
-        direct_candidates = [
-            search_root / t,
-            search_root / "trees" / t,
-            search_root / "work" / t,
-            search_root / "src" / t,
-            search_root / "repos" / t,
-            search_root / "drivers" / t,
-        ]
-        for cand in direct_candidates:
-            r = resolve_tree_root(cand)
+            r = resolve_tree_root(Path(raw))
             if r is not None:
-                found = r
-                break
-        if found is None:
-            for root, dirs, _ in os.walk(search_root):
-                rel_depth = len(Path(root).relative_to(search_root).parts)
-                if rel_depth > 3:
-                    dirs[:] = []
-                    continue
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d != "out_step15"]
-                if t in dirs:
-                    r = resolve_tree_root(Path(root) / t)
-                    if r is not None:
-                        found = r
-                        break
-        resolved[t] = found
-    return resolved
+                resolved[t] = r
+                notes.append(f"  [CLI/ENV] {t} -> {r}")
+
+    # Layer 2: Inherit exact mapping from 14_m5_m6_final_gaps.py or earlier scripts
+    if any(resolved[t] is None for t in TREES):
+        script_dirs = [
+            Path.cwd(),
+            Path(__file__).resolve().parent,
+            search_root,
+        ]
+        ws = os.environ.get("GITHUB_WORKSPACE")
+        if ws:
+            script_dirs.append(Path(ws))
+            script_dirs.append(Path(ws) / "scripts")
+        candidate_scripts: List[Path] = []
+        seen_s: Set[Path] = set()
+        for sd in script_dirs:
+            if not sd.is_dir():
+                continue
+            for pat in ("14_*.py", "13_*.py", "12_*.py", "11_*.py", "10_*.py"):
+                for sp in sorted(sd.glob(pat)):
+                    res = sp.resolve()
+                    if res not in seen_s and res != Path(__file__).resolve():
+                        seen_s.add(res)
+                        candidate_scripts.append(res)
+        for sp in candidate_scripts:
+            inherited = _extract_trees_from_prior_script(sp)
+            if inherited:
+                notes.append(f"  [INHERITED from {sp.name}] keys={sorted(inherited.keys())}")
+                for t, p in inherited.items():
+                    if resolved[t] is None:
+                        resolved[t] = p
+                if all(resolved[t] is not None for t in TREES):
+                    break
+
+    # Layer 3: Deep unconstrained filesystem scan
+    if any(resolved[t] is None for t in TREES):
+        scan_bases: List[Path] = [search_root, Path.cwd()]
+        for env_k in ("GITHUB_WORKSPACE", "RUNNER_TEMP", "HOME"):
+            v = os.environ.get(env_k)
+            if v:
+                scan_bases.append(Path(v))
+        try:
+            scan_bases.append(search_root.parent)
+        except Exception:
+            pass
+        scan_bases.append(Path("/tmp"))
+
+        dedup_bases: List[Path] = []
+        seen_b: Set[Path] = set()
+        for b in scan_bases:
+            try:
+                br = b.resolve()
+                if br.is_dir() and br not in seen_b and br != Path("/"):
+                    seen_b.add(br)
+                    dedup_bases.append(br)
+            except OSError:
+                continue
+
+        all_roots = _scan_all_driver_roots(dedup_bases, max_depth=12)
+        notes.append(f"  [DEEP SCAN] found {len(all_roots)} driver root(s):")
+        for dr in all_roots:
+            tag = _classify_driver_path(dr)
+            notes.append(f"    - {dr}  => classified={tag}")
+            if tag and resolved[tag] is None:
+                resolved[tag] = dr
+
+    return resolved, notes
 
 
 def read_lines(root: Optional[Path], rel_path: str) -> Optional[List[str]]:
@@ -520,22 +754,35 @@ def split_into_parts(sections: List[str], max_bytes: int) -> List[str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Step 15: M4 Part B + M6 final gap collector")
+    ap = argparse.ArgumentParser(description="Step 15 (v2): M4 Part B + M6 final gap collector")
     ap.add_argument("--root", default=".", help="Workspace root to auto-discover trees")
-    ap.add_argument("--out-dir", default="out_step15", help="Output directory")
+    ap.add_argument("--out-dir", default="out_15", help="Output directory")
     for t in TREES:
         ap.add_argument(f"--{t}", default=None, help=f"Explicit path to {t} tree")
     args = ap.parse_args()
 
     cli_map = {t: getattr(args, t) for t in TREES}
-    trees = discover_trees(cli_map, Path(args.root).resolve())
-
-    sections: List[str] = []
+    trees, diag_notes = discover_trees(cli_map, Path(args.root).resolve())
 
     tmap = ["=== [S0] DISCOVERED TREE ROOTS ==="]
     for t in TREES:
         tmap.append(f"  {t}: {trees[t] if trees[t] else '[MISSING]'}")
-    sections.append("\n".join(tmap))
+    if diag_notes:
+        tmap.append("--- Discovery Trace ---")
+        tmap.extend(diag_notes)
+    print("\n".join(tmap))
+
+    missing = [t for t in TREES if trees[t] is None]
+    if missing:
+        print(f"\n[ERROR] Missing tree roots: {missing}", file=sys.stderr)
+        print(f"[DIAG] cwd={Path.cwd()} GITHUB_WORKSPACE={os.environ.get('GITHUB_WORKSPACE')}", file=sys.stderr)
+        try:
+            print("[DIAG] cwd entries:", sorted(p.name for p in Path.cwd().iterdir()), file=sys.stderr)
+        except OSError:
+            pass
+        return 1
+
+    sections: List[str] = ["\n".join(tmap)]
 
     # ------------------------------------------------------------------
     # [S1] M4 PART B REMAINING VERIFICATION ANCHORS
@@ -547,12 +794,15 @@ def main() -> int:
     sections.append(section_grep(trees, "h73", "embedded", r"\bde_fragment_data_pkt\b", ctx=4))
     sections.append(section_grep(trees, "c73", "embedded", r"\bde_fragment_data_pkt\b", ctx=4))
 
-    # 2. FRAGMENT_FRAME struct definition across h72 & h73
+    # 2. FRAGMENT_FRAME struct & WTBL_CIPHER_* enum definitions
     sections.append(
         section_struct_or_macro(trees, "h73", "embedded/include", r"struct\s+_FRAGMENT_FRAME\b", max_lines=40)
     )
     sections.append(
         section_struct_or_macro(trees, "h72", "embedded/include", r"struct\s+_FRAGMENT_FRAME\b", max_lines=40)
+    )
+    sections.append(
+        section_grep(trees, "h73", "embedded/include", r"WTBL_CIPHER_NONE|WTBL_CIPHER_TKIP_MIC", ctx=4, max_hits=15)
     )
 
     # 3. ap_data.c cross-tree diffs + anchor windows across all 6 trees
@@ -569,6 +819,17 @@ def main() -> int:
             r"\(pFmeCtrl->FrDs == 1\) && \(pFmeCtrl->ToDs == 1\)",
             before=6,
             after=115,
+            occurrence=0,
+        )
+    )
+    sections.append(
+        section_anchor_all_trees(
+            trees,
+            "embedded/ap/ap_data.c",
+            "ISOLATE_INTER_STA_MCAST",
+            r"bSigmaEnabled == TRUE",
+            before=6,
+            after=10,
             occurrence=0,
         )
     )
@@ -653,7 +914,7 @@ def main() -> int:
     ]:
         sections.append(section_udiff(trees, "embedded/common/ft.c", pair[0], pair[1]))
 
-    # 4. Exact function definitions in embedded/common/ft.c (fixing Step 14 call-site regex bug)
+    # 4. Exact function definitions in embedded/common/ft.c
     for fn in [
         "FT_FillFtIeInfo",
         "FT_FillMdIeInfo",
