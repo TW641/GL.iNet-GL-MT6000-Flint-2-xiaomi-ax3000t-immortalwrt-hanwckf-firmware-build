@@ -2943,197 +2943,393 @@ jobs:
           name: 10_last_micro_anchors_v2
           path: out_10/
       
-      - name: Extract M3 remaining exact anchors (v2)
+      - name: 11) Extract M3 exact anchors (all 6 trees)
         shell: bash
         run: |
-          rm -rf out_10 && mkdir -p out_10
-          python3 - <<'PY'
-          import os, re, hashlib, difflib, pathlib
+          set -euo pipefail
+          rm -rf out_11 && mkdir -p out_11
+          python3 - <<'PYEOF'
+          import re
+          import hashlib
+          import difflib
+          import pathlib
 
-          TREES = ["h72", "y72", "c72", "h73", "y73", "c73"]
+          TREE_SPECS = [
+              ("h72", "hanwckf_7672"),
+              ("y72", "yuzhii0718_7672"),
+              ("c72", "chasey_7672"),
+              ("h73", "hanwckf_7673"),
+              ("y73", "yuzhii0718_7673"),
+              ("c73", "chasey_7673"),
+          ]
+          TREES = [alias for alias, _ in TREE_SPECS]
           MARKER = "embedded/security/cmm_wpa.c"
+
 
           def find_tree_roots():
               roots = {}
               cwd = pathlib.Path(".").resolve()
+              for alias, dirname in TREE_SPECS:
+                  direct = cwd / "work" / "patched" / dirname / "mt_wifi"
+                  if (direct / MARKER).is_file():
+                      roots[alias] = direct
+              if len(roots) == len(TREE_SPECS):
+                  return roots
+
               candidates = []
               for p in cwd.rglob("cmm_wpa.c"):
                   s = p.as_posix()
                   if s.endswith("/" + MARKER):
-                      base = pathlib.Path(s[:-len(MARKER)-1])
-                      candidates.append(base)
-              for t in TREES:
-                  matched = [b for b in candidates if t in b.parts]
+                      candidates.append(pathlib.Path(s[:-len(MARKER) - 1]))
+
+              for alias, dirname in TREE_SPECS:
+                  if alias in roots:
+                      continue
+                  matched = [b for b in candidates if dirname in b.parts or alias in b.parts]
                   if not matched:
-                      raise SystemExit(f"ERROR: Cannot locate tree '{t}' containing {MARKER}. Found: {candidates}")
-                  # Prefer shortest path matching tree name
+                      raise SystemExit(
+                          f"ERROR: Cannot locate tree '{alias}' (dir '{dirname}') containing {MARKER}. "
+                          f"Found: {candidates}"
+                      )
                   matched.sort(key=lambda x: len(x.parts))
-                  roots[t] = matched[0]
+                  roots[alias] = matched[0]
               return roots
 
-          roots = find_tree_roots()
-          out = []
-          out.append("# M3 Remaining Exact Anchors (10_last_micro_anchors_v2)\n")
-          for t in TREES:
-              out.append(f"# ROOT {t}: {roots[t]}\n")
 
-          def read_lines(tree, rel):
-              p = roots[tree] / rel
-              if not p.is_file():
-                  return None
-              return p.read_text(encoding="utf-8", errors="replace").splitlines(True)
+          def read_lines(path):
+              return path.read_text(encoding="utf-8", errors="replace").splitlines(True)
 
-          def sha8(lines):
-              return hashlib.sha256("".join(lines).encode("utf-8", "replace")).hexdigest()[:8]
 
-          def emit_dedup_blocks(title, rel, extractor):
-              out.append(f"\n## {title}\n")
-              seen = {}
-              for t in TREES:
-                  lines = read_lines(t, rel)
-                  if lines is None:
-                      out.append(f"[MISSING] {t}:{rel}\n")
+          def file_sha8(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+
+
+          def strip_c_comments_and_strings(line, in_block_comment):
+              res = []
+              i = 0
+              n = len(line)
+              in_str = None
+              while i < n:
+                  if in_block_comment:
+                      if i + 1 < n and line[i] == "*" and line[i + 1] == "/":
+                          in_block_comment = False
+                          i += 2
+                      else:
+                          i += 1
                       continue
-                  res = extractor(lines)
-                  if res is None:
-                      out.append(f"[NO_MATCH] {t}:{rel}\n")
+                  if in_str:
+                      if line[i] == "\\" and i + 1 < n:
+                          i += 2
+                      elif line[i] == in_str:
+                          in_str = None
+                          i += 1
+                      else:
+                          i += 1
                       continue
-                  s_idx, e_idx = res
-                  chunk = lines[s_idx:e_idx]
-                  h = sha8(chunk)
-                  if h in seen:
-                      ref_t, ref_s, ref_e = seen[h]
-                      out.append(f"[IDENTICAL] {t}:{rel} L{s_idx+1}-L{e_idx} sha8={h} (== {ref_t}:{rel} L{ref_s+1}-L{ref_e}, offset={s_idx-ref_s:+d})\n")
+                  if i + 1 < n and line[i] == "/" and line[i + 1] == "*":
+                      in_block_comment = True
+                      i += 2
+                  elif i + 1 < n and line[i] == "/" and line[i + 1] == "/":
+                      break
+                  elif line[i] in ('"', "'"):
+                      in_str = line[i]
+                      i += 1
                   else:
-                      seen[h] = (t, s_idx, e_idx)
-                      out.append(f"[UNIQUE] {t}:{rel} L{s_idx+1}-L{e_idx} sha8={h}\n")
-                      for i, l in enumerate(chunk, s_idx + 1):
-                          out.append(f"{i:5d}: {l}")
+                      res.append(line[i])
+                      i += 1
+              return "".join(res), in_block_comment
 
-          def extract_func(lines, sig_regex, pre=2, max_lines=260):
+
+          def is_func_definition(lines, start_idx, lookahead=20):
+              in_blk = False
+              limit = min(len(lines), start_idx + lookahead)
+              for j in range(start_idx, limit):
+                  code_only, in_blk = strip_c_comments_and_strings(lines[j], in_blk)
+                  for ch in code_only:
+                      if ch == "{":
+                          return True
+                      if ch == ";":
+                          return False
+              return False
+
+
+          def extract_func(lines, sig_regex, pre=2, max_lines=320):
               pat = re.compile(sig_regex)
               start = None
-              for i, l in enumerate(lines):
-                  if pat.search(l):
+              for i, line in enumerate(lines):
+                  if pat.search(line) and is_func_definition(lines, i):
                       start = i
                       break
               if start is None:
                   return None
+
               depth = 0
               opened = False
-              end = min(len(lines), start + max_lines)
-              for j in range(start, end):
-                  for ch in lines[j]:
+              in_blk = False
+              limit = min(len(lines), start + max_lines)
+              end = limit
+              closed_ok = False
+              for j in range(start, limit):
+                  code_only, in_blk = strip_c_comments_and_strings(lines[j], in_blk)
+                  for ch in code_only:
                       if ch == "{":
                           depth += 1
                           opened = True
                       elif ch == "}":
                           depth -= 1
-                  if opened and depth == 0:
+                  if opened and depth <= 0:
                       end = min(len(lines), j + 2)
+                      closed_ok = True
                       break
-              return (max(0, start - pre), end)
+              return (max(0, start - pre), end, closed_ok, depth)
 
-          # [M3-P1] Full wpa_rsne_sanity across all 6 trees
-          emit_dedup_blocks(
-              "[M3-P1] wpa_rsne_sanity FULL (all 6 trees)",
-              "embedded/security/cmm_wpa.c",
-              lambda ls: extract_func(ls, r"^BOOLEAN\s+wpa_rsne_sanity\s*\(", pre=2, max_lines=260),
-          )
 
-          # [M3-P2] Unified diff of embedded/security/cmm_wpa.c between h73 and c73
-          out.append("\n## [M3-P2] DIFF h73 vs c73 :: embedded/security/cmm_wpa.c (-U 4)\n")
-          h73_wpa = read_lines("h73", "embedded/security/cmm_wpa.c")
-          c73_wpa = read_lines("c73", "embedded/security/cmm_wpa.c")
-          diff_lines = list(difflib.unified_diff(
-              h73_wpa, c73_wpa,
-              fromfile="h73/embedded/security/cmm_wpa.c",
-              tofile="c73/embedded/security/cmm_wpa.c",
-              n=4,
-          ))
-          out.append(f"# diff_lines={len(diff_lines)}\n")
-          out.extend(diff_lines)
+          def fmt_lines(lines, s, e):
+              out = []
+              for i in range(s, e):
+                  line = lines[i]
+                  if not line.endswith("\n"):
+                      line = line + "\n"
+                  out.append(f"{i + 1:5d}: {line}")
+              return "".join(out)
 
-          # [M3-P3] WPAConstructEapolMsg & WPABuildPairMsg1 across all 6 trees
-          emit_dedup_blocks(
-              "[M3-P3a] WPAConstructEapolMsg FULL (all 6 trees)",
-              "embedded/security/cmm_wpa.c",
-              lambda ls: extract_func(ls, r"^VOID\s+WPAConstructEapolMsg\s*\(", pre=3, max_lines=220),
-          )
-          emit_dedup_blocks(
-              "[M3-P3b] WPABuildPairMsg1 header + first 90 lines (all 6 trees)",
-              "embedded/security/cmm_wpa.c",
-              lambda ls: (lambda idx: (max(0, idx - 5), min(len(ls), idx + 90)) if idx is not None else None)(
-                  next((i for i, l in enumerate(ls) if re.search(r"^VOID\s+WPABuildPairMsg1\s*\(", l)), None)
-              ),
-          )
 
-          # [M3-P4] Symbol / Macro / Makefile verification across h72, h73, c73
-          out.append("\n## [M3-P4] Symbol & Build Checks (h72, h73, c73)\n")
-          sym_pat = re.compile(
-              r"\b(WDEV_TYPE_GO|IS_AKM_FILS_Entry|sae_authenticated|pmk_cache|"
-              r"is_pmkid_cache_in_sec_config|crypto_memneq|get_random_bytes)\b|crypto/utils\.h|cmm_wpa_adhoc"
-          )
-          for t in ["h72", "h73", "c73"]:
-              out.append(f"\n### [M3-P4] tree={t}\n")
-              base = roots[t]
-              # Check Makefiles / Kconfig + embedded/include + embedded/security
-              hits = []
-              for p in sorted(base.rglob("*")):
-                  if not p.is_file():
-                      continue
-                  rel = p.relative_to(base).as_posix()
-                  if not (
-                      rel.startswith("embedded/include/")
-                      or rel.startswith("embedded/security/")
-                      or "Makefile" in p.name
-                      or "Kconfig" in p.name
-                      or p.name.endswith(".mk")
-                  ):
-                      continue
-                  try:
-                      txt = p.read_text(encoding="utf-8", errors="replace").splitlines()
-                  except Exception:
-                      continue
-                  for ln, line in enumerate(txt, 1):
-                      if sym_pat.search(line):
-                          hits.append(f"  {rel}:{ln}: {line.strip()[:140]}\n")
-              out.append(f"# total_hits={len(hits)}\n")
-              out.extend(hits[:250])
-              if len(hits) > 250:
-                  out.append(f"  ... ({len(hits) - 250} more truncated)\n")
+          def split_into_chunks(sections, max_bytes=55000):
+              chunks = []
+              cur_lines = []
+              cur_bytes = 0
+              for sec_name, sec_text in sections:
+                  sec_bytes = len(sec_text.encode("utf-8"))
+                  if cur_bytes > 0 and cur_bytes + sec_bytes > max_bytes:
+                      chunks.append("".join(cur_lines))
+                      cur_lines = []
+                      cur_bytes = 0
+                  if sec_bytes <= max_bytes:
+                      cur_lines.append(sec_text)
+                      cur_bytes += sec_bytes
+                  else:
+                      for line in sec_text.splitlines(True):
+                          lb = len(line.encode("utf-8"))
+                          if cur_bytes > 0 and cur_bytes + lb > max_bytes:
+                              chunks.append("".join(cur_lines))
+                              cont_hdr = f"=== [CONT: {sec_name}] ===\n"
+                              cur_lines = [cont_hdr]
+                              cur_bytes = len(cont_hdr.encode("utf-8"))
+                          cur_lines.append(line)
+                          cur_bytes += lb
+              if cur_lines:
+                  chunks.append("".join(cur_lines))
+              return chunks
 
-          # Chunk into <=24KB UTF-8 files
-          full = "".join(out)
-          MAX_BYTES = 23500
-          chunks = []
-          cur = []
-          cur_b = 0
-          for line in full.splitlines(True):
-              lb = len(line.encode("utf-8"))
-              if cur and cur_b + lb > MAX_BYTES:
-                  chunks.append("".join(cur))
-                  cur = [line]
-                  cur_b = lb
-              else:
-                  cur.append(line)
-                  cur_b += lb
-          if cur:
-              chunks.append("".join(cur))
 
-          total = len(chunks)
-          for idx, body in enumerate(chunks, 1):
-              fn = f"out_10/10_m3_v2_p{idx}of{total}.txt"
-              header = f"=== FILE: 10_m3_v2_p{idx}of{total}.txt | PART {idx}/{total} | BYTES: {len(body.encode('utf-8'))} ===\n"
-              pathlib.Path(fn).write_text(header + body, encoding="utf-8")
-              print(f"Wrote {fn}")
-          PY
+          def main():
+              roots = find_tree_roots()
+              sections = []
 
-      - name: Upload artifact
+              # 0. Tree root verification & M3 core file SHA256/line-count matrix
+              hdr = ["=== [M3-P0] TREE ROOTS & CORE FILE SHA256 MATRIX ===\n"]
+              for t in TREES:
+                  hdr.append(f"  {t}: {roots[t]}\n")
+              hdr.append("\n")
+              core_files = [
+                  "embedded/security/cmm_wpa.c",
+                  "embedded/security/cmm_wpa_adhoc.c",
+                  "embedded/include/security/sec_cmm.h",
+                  "embedded/include/security/dot11i_wpa.h",
+              ]
+              for cf in core_files:
+                  hdr.append(f"FILE: {cf}\n")
+                  for t in TREES:
+                      fp = roots[t] / cf
+                      if fp.is_file():
+                          lc = len(read_lines(fp))
+                          hdr.append(f"  {t}: sha8={file_sha8(fp)} lines={lc}\n")
+                      else:
+                          hdr.append(f"  {t}: [MISSING]\n")
+              sections.append(("M3-P0_ROOTS_AND_SHA", "".join(hdr)))
+
+              # 1. Full wpa_rsne_sanity across all 6 trees
+              sec1 = ["=== [M3-P1] FULL wpa_rsne_sanity (ALL 6 TREES) ===\n"]
+              for t in TREES:
+                  p = roots[t] / MARKER
+                  ls = read_lines(p)
+                  r = extract_func(
+                      ls,
+                      r"^\s*(?:static\s+)?BOOLEAN\s+wpa_rsne_sanity\s*\(",
+                      pre=2,
+                      max_lines=320,
+                  )
+                  sec1.append(f"\n--- [{t}] {MARKER} (total={len(ls)}) ---\n")
+                  if r:
+                      s, e, ok, depth = r
+                      sec1.append(f"[LINES {s + 1}-{e} | CLOSED_OK={ok} | FINAL_DEPTH={depth}]\n")
+                      sec1.append(fmt_lines(ls, s, e))
+                  else:
+                      sec1.append("[NO_MATCH]\n")
+              sections.append(("M3-P1_WPA_RSNE_SANITY", "".join(sec1)))
+
+              # 2. Pairwise unified diffs of cmm_wpa.c (same-version branches)
+              diff_pairs = [
+                  ("h73", "c73"),
+                  ("h73", "y73"),
+                  ("h72", "c72"),
+                  ("h72", "y72"),
+              ]
+              sec2 = ["=== [M3-P2] UNIFIED DIFFS OF cmm_wpa.c (SAME-VERSION BRANCHES) ===\n"]
+              for a, b in diff_pairs:
+                  la = read_lines(roots[a] / MARKER)
+                  lb = read_lines(roots[b] / MARKER)
+                  diff_txt = "".join(difflib.unified_diff(
+                      la,
+                      lb,
+                      fromfile=f"{a}/{MARKER}",
+                      tofile=f"{b}/{MARKER}",
+                      n=4,
+                  ))
+                  sec2.append(f"\n--- DIFF {a} vs {b} ---\n")
+                  if diff_txt:
+                      if not diff_txt.endswith("\n"):
+                          diff_txt += "\n"
+                      sec2.append(diff_txt)
+                  else:
+                      sec2.append("[IDENTICAL]\n")
+              sections.append(("M3-P2_CMM_WPA_DIFFS", "".join(sec2)))
+
+              # 3a. Full WPAConstructEapolMsg across all 6 trees
+              sec3a = ["=== [M3-P3a] FULL WPAConstructEapolMsg (ALL 6 TREES) ===\n"]
+              for t in TREES:
+                  p = roots[t] / MARKER
+                  ls = read_lines(p)
+                  r = extract_func(
+                      ls,
+                      r"^\s*(?:static\s+)?VOID\s+WPAConstructEapolMsg\s*\(",
+                      pre=2,
+                      max_lines=360,
+                  )
+                  sec3a.append(f"\n--- [{t}] WPAConstructEapolMsg ---\n")
+                  if r:
+                      s, e, ok, depth = r
+                      sec3a.append(f"[LINES {s + 1}-{e} | CLOSED_OK={ok} | FINAL_DEPTH={depth}]\n")
+                      sec3a.append(fmt_lines(ls, s, e))
+                  else:
+                      sec3a.append("[NO_MATCH]\n")
+              sections.append(("M3-P3a_WPACONSTRUCTEAPOLMSG", "".join(sec3a)))
+
+              # 3b. Full WPABuildPairMsg1 across all 6 trees
+              sec3b = ["=== [M3-P3b] FULL WPABuildPairMsg1 (ALL 6 TREES) ===\n"]
+              for t in TREES:
+                  p = roots[t] / MARKER
+                  ls = read_lines(p)
+                  r = extract_func(
+                      ls,
+                      r"^\s*(?:static\s+)?VOID\s+WPABuildPairMsg1\s*\(",
+                      pre=2,
+                      max_lines=240,
+                  )
+                  sec3b.append(f"\n--- [{t}] WPABuildPairMsg1 ---\n")
+                  if r:
+                      s, e, ok, depth = r
+                      sec3b.append(f"[LINES {s + 1}-{e} | CLOSED_OK={ok} | FINAL_DEPTH={depth}]\n")
+                      sec3b.append(fmt_lines(ls, s, e))
+                  else:
+                      sec3b.append("[NO_MATCH]\n")
+              sections.append(("M3-P3b_WPABUILDPAIRMSG1", "".join(sec3b)))
+
+              # 4. Symbol & Build verification across h72, h73, c73
+              sec4 = ["=== [M3-P4] SYMBOL & BUILD VERIFICATION (h72, h73, c73) ===\n"]
+              build_terms = ["cmm_wpa_adhoc"]
+              code_terms = [
+                  "WDEV_TYPE_GO",
+                  "IS_AKM_FILS_Entry",
+                  "sae_authenticated",
+                  "pmk_cache",
+                  "is_pmkid_cache_in_sec_config",
+                  "crypto_memneq",
+                  "crypto/utils.h",
+                  "get_random_bytes",
+                  "memchr_inv",
+              ]
+              for t in ["h72", "h73", "c73"]:
+                  base = roots[t]
+                  pkg_root = base.parent
+                  sec4.append(f"\n--- [{t}] BUILD FILE CHECK (scan {pkg_root.name}/) ---\n")
+                  for term in build_terms:
+                      hits = []
+                      for fp in sorted(pkg_root.rglob("*")):
+                          if not fp.is_file():
+                              continue
+                          if not (
+                              fp.name.startswith("Makefile")
+                              or fp.name.startswith("Kconfig")
+                              or fp.suffix == ".mk"
+                          ):
+                              continue
+                          txt = fp.read_text(encoding="utf-8", errors="replace")
+                          if term in txt:
+                              rel = fp.relative_to(pkg_root).as_posix()
+                              for idx, line in enumerate(txt.splitlines(), 1):
+                                  if term in line:
+                                      hits.append(f"  {rel}:{idx}: {line.strip()}")
+                      sec4.append(f"BUILD_TERM '{term}' ({len(hits)} hits):\n")
+                      for h in hits[:40]:
+                          sec4.append(h + "\n")
+
+                  sec4.append(f"\n--- [{t}] C/H SYMBOL CHECK (scan mt_wifi/) ---\n")
+                  c_files = sorted(
+                      fp for fp in base.rglob("*")
+                      if fp.is_file() and fp.suffix in (".c", ".h")
+                  )
+                  for term in code_terms:
+                      hits = []
+                      for fp in c_files:
+                          txt = fp.read_text(encoding="utf-8", errors="replace")
+                          if term in txt:
+                              rel = fp.relative_to(base).as_posix()
+                              for idx, line in enumerate(txt.splitlines(), 1):
+                                  if term in line:
+                                      hits.append(f"  {rel}:{idx}: {line.strip()}")
+                      sec4.append(f"SYMBOL '{term}' ({len(hits)} hits):\n")
+                      for h in hits[:30]:
+                          sec4.append(h + "\n")
+                      if len(hits) > 30:
+                          sec4.append(f"  ... (+{len(hits) - 30} more)\n")
+              sections.append(("M3-P4_SYMBOLS_AND_BUILD", "".join(sec4)))
+
+              chunks = split_into_chunks(sections, max_bytes=55000)
+              out_dir = pathlib.Path("out_11")
+              total = len(chunks)
+              guide = [f"=== 11_m3_exact_anchors UPLOAD GUIDE (TOTAL PARTS: {total}) ===\n"]
+              for idx, body in enumerate(chunks, 1):
+                  fn = f"11_m3_exact_anchors_p{idx}of{total}.txt"
+                  body_bytes = body.encode("utf-8")
+                  body_sha8 = hashlib.sha256(body_bytes).hexdigest()[:8]
+                  body_lines = body.count("\n")
+                  header = (
+                      f"=== FILE: {fn} | PART {idx}/{total} | "
+                      f"BODY_LINES: {body_lines} | BODY_BYTES: {len(body_bytes)} ===\n\n"
+                  )
+                  footer = f"\n=== EOF: {fn} | SHA256_8: {body_sha8} ===\n"
+                  full_text = header + body + footer
+                  (out_dir / fn).write_text(full_text, encoding="utf-8")
+                  guide.append(
+                      f"  [{idx}/{total}] {fn} | lines={body_lines} | "
+                      f"bytes={len(full_text.encode('utf-8'))} | sha8={body_sha8}\n"
+                  )
+
+              (out_dir / "00_UPLOAD_GUIDE_11.txt").write_text("".join(guide), encoding="utf-8")
+              print("".join(guide))
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+
+      - name: 11b) Upload M3 exact anchors
         uses: actions/upload-artifact@v4
         with:
-          name: 11_last_micro_anchors_v2
+          name: 11_m3_exact_anchors
           path: out_11/
+          if-no-files-found: error
       
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
