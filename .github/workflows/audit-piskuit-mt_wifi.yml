@@ -1481,6 +1481,327 @@ jobs:
           PYEOF_06
           python3 work/gen_06_anchors.py
 
+      - name: Generate 07 Final Gaps Anchors
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'PYEOF_07' > work/gen_07_final_gaps.py
+          #!/usr/bin/env python3
+          import glob, hashlib, os, re
+
+          TREES = {
+              "h72": "work/patched/hanwckf_7672/mt_wifi",
+              "y72": "work/patched/yuzhii0718_7672/mt_wifi",
+              "c72": "work/patched/chasey_7672/mt_wifi",
+              "h73": "work/patched/hanwckf_7673/mt_wifi",
+              "y73": "work/patched/yuzhii0718_7673/mt_wifi",
+              "c73": "work/patched/chasey_7673/mt_wifi",
+          }
+          OUT_DIR = "work/out"
+          os.makedirs(OUT_DIR, exist_ok=True)
+          out = []
+
+          for k, d in TREES.items():
+              if not os.path.isdir(d):
+                  raise SystemExit(f"MISSING TREE: {k} -> {d}")
+
+          def read_lines(path):
+              with open(path, "r", encoding="utf-8", errors="replace") as f:
+                  return f.read().splitlines()
+
+          def dump_range(title, rel, tree_key, start, end):
+              p = os.path.join(TREES[tree_key], rel)
+              out.append("")
+              if not os.path.isfile(p):
+                  out.append(f"=== {title} ({tree_key}:{rel}): MISSING ===")
+                  return
+              ls = read_lines(p)
+              s = max(1, start)
+              e = min(len(ls), end)
+              out.append(f"=== {title} ({tree_key}:{rel} L{s}-L{e}) ===")
+              for i in range(s, e + 1):
+                  out.append(f"{i:5d}: {ls[i-1]}")
+
+          def strip_c_line(line, in_blk):
+              res = []
+              i, n = 0, len(line)
+              in_str, in_chr = False, False
+              while i < n:
+                  if in_blk:
+                      if line[i:i+2] == "*/":
+                          in_blk = False
+                          i += 2
+                      else:
+                          i += 1
+                  elif in_str:
+                      if line[i] == "\\" and i + 1 < n:
+                          i += 2
+                      elif line[i] == '"':
+                          in_str = False
+                          i += 1
+                      else:
+                          i += 1
+                  elif in_chr:
+                      if line[i] == "\\" and i + 1 < n:
+                          i += 2
+                      elif line[i] == "'":
+                          in_chr = False
+                          i += 1
+                      else:
+                          i += 1
+                  else:
+                      if line[i:i+2] == "/*":
+                          in_blk = True
+                          i += 2
+                      elif line[i:i+2] == "//":
+                          break
+                      elif line[i] == '"':
+                          in_str = True
+                          i += 1
+                      elif line[i] == "'":
+                          in_chr = True
+                          i += 1
+                      else:
+                          res.append(line[i])
+                          i += 1
+              return "".join(res), in_blk
+
+          def find_func_lines(lines, name):
+              pat = re.compile(rf"\b{re.escape(name)}\s*\(")
+              in_blk_scan = False
+              for idx, line in enumerate(lines):
+                  clean_head, in_blk_scan = strip_c_line(line, in_blk_scan)
+                  if not pat.search(clean_head):
+                      continue
+                  s = clean_head.lstrip()
+                  if s.startswith(("if", "else", "while", "for", "return", "switch", "#")):
+                      continue
+                  if "=" in clean_head.split(name, 1)[0]:
+                      continue
+                  j = idx
+                  found_brace = False
+                  tmp_blk = False
+                  while j < min(len(lines), idx + 25):
+                      clean, tmp_blk = strip_c_line(lines[j], tmp_blk)
+                      if "{" in clean:
+                          found_brace = True
+                          break
+                      if ";" in clean:
+                          break
+                      j += 1
+                  if not found_brace:
+                      continue
+                  start = max(0, idx - 2)
+                  depth = 0
+                  started = False
+                  in_blk = False
+                  for k in range(j, len(lines)):
+                      clean, in_blk = strip_c_line(lines[k], in_blk)
+                      for ch in clean:
+                          if ch == "{":
+                              depth += 1
+                              started = True
+                          elif ch == "}":
+                              depth -= 1
+                              if started and depth == 0:
+                                  return start + 1, k + 1
+              return None
+
+          # 1. Existing mt_wifi patch lists (highest numbers)
+          out.append("=== [1] EXISTING MT_WIFI PATCH LISTS ===")
+          for d in sorted(glob.glob("work/**/mt_wifi/patches-*", recursive=True)):
+              if os.path.isdir(d):
+                  files = sorted(os.listdir(d))
+                  out.append(f"{d} ({len(files)}): first={files[:2]} last={files[-5:]}")
+
+          # 2. B1: Full CalculateMIC definition in h72, h73, c73 + all references
+          out.append("")
+          out.append("=== [2] B1: CalculateMIC DEFINITIONS & REFERENCES ===")
+          for tk in ["h72", "h73", "c73"]:
+              rel = "embedded/security/cmm_wpa.c"
+              ls = read_lines(os.path.join(TREES[tk], rel))
+              span = find_func_lines(ls, "CalculateMIC")
+              if span:
+                  dump_range(f"{tk}::CalculateMIC", rel, tk, span[0], span[1])
+              else:
+                  hits = [i for i, l in enumerate(ls, 1) if "CalculateMIC" in l]
+                  out.append(f"=== {tk}::CalculateMIC NOT FOUND; hits={hits} ===")
+                  for h in hits:
+                      if 3400 <= h <= 3650:
+                          dump_range(f"{tk}::CalculateMIC fallback", rel, tk, h - 2, h + 75)
+                          break
+
+          h72 = TREES["h72"]
+          out.append("")
+          out.append("=== [2b] CalculateMIC REFERENCES (h72) ===")
+          for root, _, fns in os.walk(h72):
+              for fn in sorted(fns):
+                  if not fn.endswith((".c", ".h")):
+                      continue
+                  full = os.path.join(root, fn)
+                  rel = os.path.relpath(full, h72)
+                  ls = read_lines(full)
+                  for i, l in enumerate(ls, 1):
+                      if "CalculateMIC" in l:
+                          out.append(f"{rel}:{i}: {l.strip()}")
+
+          # 3. WpaMessageSanity callers (MsgLen semantics)
+          out.append("")
+          out.append("=== [3] WpaMessageSanity CALLERS (h72) ===")
+          wpa_lines = read_lines(os.path.join(h72, "embedded/security/cmm_wpa.c"))
+          for i, l in enumerate(wpa_lines, 1):
+              if "WpaMessageSanity" in l and not l.lstrip().startswith(("BOOLEAN", "/*", "*")):
+                  out.append(f"-- caller around L{i} --")
+                  for k in range(max(1, i - 2), min(len(wpa_lines), i + 4) + 1):
+                      out.append(f"{k:5d}: {wpa_lines[k-1]}")
+
+          # 4. RX_BLK struct (is FC pointer or array?) + ap_data.c HDR_TRANS tail + h73/c73 caller check
+          out.append("")
+          out.append("=== [4] RX_BLK.FC DEFINITION & HDR_TRANS CALLERS ===")
+          for root, _, fns in os.walk(os.path.join(h72, "embedded/include")):
+              for fn in sorted(fns):
+                  if not fn.endswith(".h"):
+                      continue
+                  full = os.path.join(root, fn)
+                  rel = os.path.relpath(full, h72)
+                  ls = read_lines(full)
+                  for i, l in enumerate(ls, 1):
+                      if re.search(r"struct\s+_RX_BLK\b", l):
+                          dump_range(f"STRUCT _RX_BLK ({rel})", rel, "h72", i, i + 55)
+                          break
+
+          dump_range("h72 ap_data.c HDR_TRANS after de_fragment_data_pkt", "embedded/ap/ap_data.c", "h72", 4445, 4495)
+          for tk in ["h73", "c73"]:
+              for rel in ["embedded/ap/ap_data.c", "embedded/sta/sta_data.c"]:
+                  ls = read_lines(os.path.join(TREES[tk], rel))
+                  hits = [i for i, l in enumerate(ls, 1) if "de_fragment_data_pkt(" in l]
+                  out.append(f"{tk}:{rel} de_fragment_data_pkt lines={hits}")
+
+          # 5. ap_mgmt_auth.c: late SAE PMF block & auth_failure label (h72, h73, c73)
+          for tk in ["h72", "h73", "c73"]:
+              rel = "embedded/fsm/ap_mgmt_auth.c"
+              ls = read_lines(os.path.join(TREES[tk], rel))
+              pmf_hits = [i for i, l in enumerate(ls, 1) if "UsePMFConnect" in l]
+              out.append("")
+              out.append(f"--- {tk} ap_mgmt_auth.c UsePMFConnect lines={pmf_hits} ---")
+              for h in pmf_hits:
+                  if h > 950:
+                      dump_range(f"{tk} auth SAE/late PMF block", rel, tk, h - 6, h + 35)
+              for i, l in enumerate(ls, 1):
+                  if l.strip().startswith("auth_failure:"):
+                      dump_range(f"{tk} auth_failure label", rel, tk, i - 2, i + 30)
+                      break
+
+          # 6. sta/sanity.c full IE_RSNXE..IE_EXTENSION_ID_ECDH (all 6 trees) + EXT_ECDH_PARAMETER_IE
+          for tk in ["h72", "y72", "c72", "h73", "y73", "c73"]:
+              ls = read_lines(os.path.join(TREES[tk], "embedded/sta/sanity.c"))
+              for i, l in enumerate(ls, 1):
+                  if "case IE_RSNXE:" in l:
+                      dump_range(f"{tk} sta/sanity.c RSNXE..ECDH", "embedded/sta/sanity.c", tk, i - 1, i + 75)
+                      break
+
+          out.append("")
+          out.append("=== [6b] EXT_ECDH_PARAMETER_IE DEFINITIONS ===")
+          for root, _, fns in os.walk(h72):
+              for fn in sorted(fns):
+                  if not fn.endswith(".h"):
+                      continue
+                  full = os.path.join(root, fn)
+                  rel = os.path.relpath(full, h72)
+                  ls = read_lines(full)
+                  for i, l in enumerate(ls, 1):
+                      if "_EXT_ECDH_PARAMETER_IE" in l:
+                          dump_range(f"EXT_ECDH_PARAMETER_IE in {rel}", rel, "h72", i - 4, i + 12)
+
+          # 7. c73 helpers + rrm sanity + h72/c72 2nd ssidbuf
+          for tk, rel, fn in [
+              ("c73", "embedded/security/cmm_wpa.c", "wpa_key_request_valid"),
+              ("c73", "embedded/security/cmm_wpa.c", "wpa_pair_msg1_ready"),
+          ]:
+              ls = read_lines(os.path.join(TREES[tk], rel))
+              span = find_func_lines(ls, fn)
+              if span:
+                  dump_range(f"{tk}::{fn}", rel, tk, span[0], span[1])
+              else:
+                  out.append(f"=== {tk}::{fn} ({rel}): NOT FOUND ===")
+
+          for p in sorted(glob.glob(os.path.join(h72, "embedded/common/rrm*.c"))):
+              rel = os.path.relpath(p, h72)
+              ls = read_lines(p)
+              span = find_func_lines(ls, "RRM_PeerNeighborReqSanity")
+              if span:
+                  dump_range("h72::RRM_PeerNeighborReqSanity", rel, "h72", span[0], span[1])
+
+          for tk in ["h72", "c72"]:
+              ls = read_lines(os.path.join(TREES[tk], "embedded/common/rrm.c"))
+              for i, l in enumerate(ls, 1):
+                  if i > 2000 and "ssidbuf[SsidLen]" in l:
+                      dump_range(f"{tk} rrm.c 2nd ssidbuf", "embedded/common/rrm.c", tk, i - 10, i + 6)
+                      break
+
+          # Chunk <= 25 KB/file (Hard Guardrails: <= 28 KB/file, <= 95 KB/batch, <= 4 files/batch)
+          MAX_BYTES = 25 * 1024
+          chunks, cur, cur_b = [], [], 0
+          for line in out:
+              b = len((line + "\n").encode("utf-8"))
+              if cur and cur_b + b > MAX_BYTES:
+                  chunks.append(cur)
+                  cur, cur_b = [line], b
+              else:
+                  cur.append(line)
+                  cur_b += b
+          if cur:
+              chunks.append(cur)
+
+          guide = [
+              "=== 07 FINAL GAPS SAFE UPLOAD GUIDE (HARD GUARDRAILS VERIFIED) ===",
+              "Policy: <= 28 KB/file | <= 95 KB/batch | <= 4 files/batch",
+          ]
+          total = len(chunks)
+          file_entries = []
+          for idx, ch in enumerate(chunks, 1):
+              fn = f"07_final_gaps_p{idx}of{total}.txt"
+              body = "\n".join(ch) + "\n"
+              sha8 = hashlib.sha256(body.encode("utf-8")).hexdigest()[:8]
+              hdr = f"=== FILE: {fn} | PART {idx}/{total} | BODY_LINES: {len(ch)} ===\n"
+              ftr = f"=== EOF: {fn} | SHA256_8: {sha8} ===\n"
+              full = hdr + body + ftr
+              with open(os.path.join(OUT_DIR, fn), "w", encoding="utf-8", newline="\n") as f:
+                  f.write(full)
+              size_b = len(full.encode("utf-8"))
+              assert size_b <= 28 * 1024, f"{fn} exceeds 28 KB ({size_b})"
+              file_entries.append((fn, size_b, len(ch) + 2, sha8))
+
+          batches, cur_bat, cur_bat_b = [], [], 0
+          for item in file_entries:
+              if cur_bat and (len(cur_bat) >= 4 or cur_bat_b + item[1] > 95 * 1024):
+                  batches.append((cur_bat, cur_bat_b))
+                  cur_bat, cur_bat_b = [item], item[1]
+              else:
+                  cur_bat.append(item)
+                  cur_bat_b += item[1]
+          if cur_bat:
+              batches.append((cur_bat, cur_bat_b))
+
+          guide.append(f"Total generated files: {total} | Total upload batches: {len(batches)}")
+          for bi, (bat, bb) in enumerate(batches, 1):
+              guide.append("")
+              guide.append(f"## Batch {bi} ({len(bat)} files, {bb/1024.0:.1f} KB total):")
+              for fn, sb, lcnt, sha8 in bat:
+                  guide.append(f"- {fn:34s} | {sb/1024.0:5.1f} KB | {lcnt:4d} lines | EOF_SHA8={sha8}")
+          guide.append("")
+          guide.append("=== EOF: 00_UPLOAD_GUIDE_07.txt ===")
+
+          guide_txt = "\n".join(guide) + "\n"
+          with open(os.path.join(OUT_DIR, "00_UPLOAD_GUIDE_07.txt"), "w", encoding="utf-8", newline="\n") as f:
+              f.write(guide_txt)
+          print(guide_txt)
+          PYEOF_07
+          python3 work/gen_07_final_gaps.py
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f work/out/00_UPLOAD_GUIDE_07.txt ]; then
+            { echo "### 07 Final Gaps Upload Guide"; echo '```text'; cat work/out/00_UPLOAD_GUIDE_07.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
