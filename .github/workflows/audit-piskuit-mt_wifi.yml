@@ -2491,6 +2491,205 @@ jobs:
               main()
           PYEOF
 
+      - name: 09 Extract Final M3-M7 Blindspot Anchors (Single File, Zero Noise)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, hashlib, pathlib
+
+          TREE_SPECS = [
+              ("h72", "patched/hanwckf_7672/mt_wifi"),
+              ("y72", "patched/yuzhii0718_7672/mt_wifi"),
+              ("c72", "patched/chasey_7672/mt_wifi"),
+              ("h73", "patched/hanwckf_7673/mt_wifi"),
+              ("y73", "patched/yuzhii0718_7673/mt_wifi"),
+              ("c73", "patched/chasey_7673/mt_wifi"),
+          ]
+
+          roots = {}
+          for tag, path in TREE_SPECS:
+              if not os.path.isdir(path):
+                  raise SystemExit(f"[FATAL] Missing expected tree root: {path}")
+              roots[tag] = path
+
+          out = []
+          out.append("=== 09 FINAL M3-M7 BLINDSPOT ANCHORS (DEDUP-EXACT, ZERO NOISE) ===")
+          out.append("")
+          for tag, path in TREE_SPECS:
+              out.append(f"  TREE: {tag} -> {path}")
+
+          def read_lines(tag, rel):
+              p = os.path.join(roots[tag], rel)
+              if not os.path.isfile(p):
+                  return None
+              with open(p, "r", encoding="utf-8", errors="replace") as f:
+                  return f.read().splitlines()
+
+          def sha8(lines):
+              return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:8]
+
+          def emit_grep_dedup(section_title, rel, pattern, before, after, trees=None, max_hits=10):
+              if trees is None:
+                  trees = [t for t, _ in TREE_SPECS]
+              out.append("")
+              out.append(f"## {section_title}")
+              out.append(f"TARGET: {rel} | REGEX: {pattern} | CTX: -{before}/+{after}")
+              rx = re.compile(pattern)
+              # Collect hit blocks per tree: list of (start_1idx, end_1idx, raw_lines)
+              seen_by_hit_idx = {}
+              for tag in trees:
+                  lines = read_lines(tag, rel)
+                  if lines is None:
+                      out.append(f"[MISSING] {tag}:{rel}")
+                      continue
+                  hits = [i for i, l in enumerate(lines) if rx.search(l)]
+                  if not hits:
+                      out.append(f"[NO_MATCH] {tag}:{rel}")
+                      continue
+                  # Merge overlapping windows
+                  windows = []
+                  for idx in hits[:max_hits]:
+                      s = max(0, idx - before)
+                      e = min(len(lines), idx + after + 1)
+                      if windows and s <= windows[-1][1]:
+                          windows[-1] = (windows[-1][0], max(windows[-1][1], e))
+                      else:
+                          windows.append((s, e))
+                  for wi, (s, e) in enumerate(windows):
+                      chunk = lines[s:e]
+                      h = sha8(chunk)
+                      key = (wi, h)
+                      if key in seen_by_hit_idx:
+                          ref_tag, ref_s, ref_e = seen_by_hit_idx[key]
+                          off = (s + 1) - ref_s
+                          sign = "+" if off >= 0 else ""
+                          out.append(
+                              f"[IDENTICAL] {tag}:{rel}#{wi} L{s+1}-L{e} sha8={h} "
+                              f"(== {ref_tag}:{rel}#{wi} L{ref_s}-L{ref_e}, offset={sign}{off})"
+                          )
+                      else:
+                          seen_by_hit_idx[key] = (tag, s + 1, e)
+                          out.append(f"[UNIQUE] {tag}:{rel}#{wi} L{s+1}-L{e} sha8={h}")
+                          for ln in range(s, e):
+                              out.append(f"{ln+1:5d}: {lines[ln]}")
+
+          def emit_dir_grep(section_title, subdir, pattern, before, after, trees=("h72", "h73", "c73"), max_hits=6):
+              out.append("")
+              out.append(f"## {section_title}")
+              out.append(f"DIR: {subdir} | REGEX: {pattern} | CTX: -{before}/+{after}")
+              rx = re.compile(pattern)
+              seen = {}
+              for tag in trees:
+                  base = os.path.join(roots[tag], subdir)
+                  if not os.path.isdir(base):
+                      out.append(f"[MISSING_DIR] {tag}:{subdir}")
+                      continue
+                  found = 0
+                  for p in sorted(pathlib.Path(base).rglob("*")):
+                      if not p.is_file() or p.suffix not in (".c", ".h"):
+                          continue
+                      rel = str(p.relative_to(roots[tag]))
+                      lines = read_lines(tag, rel)
+                      if not lines:
+                          continue
+                      for idx, l in enumerate(lines):
+                          if rx.search(l):
+                              found += 1
+                              s = max(0, idx - before)
+                              e = min(len(lines), idx + after + 1)
+                              chunk = lines[s:e]
+                              h = sha8(chunk)
+                              key = (rel, h)
+                              if key in seen:
+                                  ref_tag, ref_s, ref_e = seen[key]
+                                  off = (s + 1) - ref_s
+                                  sign = "+" if off >= 0 else ""
+                                  out.append(
+                                      f"[IDENTICAL] {tag}:{rel} L{s+1}-L{e} sha8={h} "
+                                      f"(== {ref_tag}:{rel} L{ref_s}-L{ref_e}, offset={sign}{off})"
+                                  )
+                              else:
+                                  seen[key] = (tag, s + 1, e)
+                                  out.append(f"[UNIQUE] {tag}:{rel} L{s+1}-L{e} sha8={h}")
+                                  for ln in range(s, e):
+                                      out.append(f"{ln+1:5d}: {lines[ln]}")
+                              if found >= max_hits:
+                                  break
+                      if found >= max_hits:
+                          break
+                  if found == 0:
+                      out.append(f"[NO_MATCH] {tag}:{subdir}")
+
+          # === [M3] Remaining Anchors ===
+          emit_grep_dedup("[M3.1] cmm_wpa.c :: WpaState = AS_PTKINITDONE",
+                          "embedded/security/cmm_wpa.c",
+                          r"WpaState\s*=\s*AS_PTKINITDONE", 10, 12)
+          emit_grep_dedup("[M3.2] cmm_wpa.c :: WPAStart4WayHS",
+                          "embedded/security/cmm_wpa.c",
+                          r"VOID\s+WPAStart4WayHS\s*\(", 2, 55)
+          emit_grep_dedup("[M3.3] cmm_wpa.c :: WPABuildPairMsg1 pHandshake4Way anchor",
+                          "embedded/security/cmm_wpa.c",
+                          r"pHandshake4Way\s*=\s*&pSecConfig->Handshake;", 10, 10)
+          emit_grep_dedup("[M3.4] cmm_wpa_adhoc.c :: eapol_len & CalculateMIC",
+                          "embedded/security/cmm_wpa_adhoc.c",
+                          r"eapol_len\s*=|WPACalculateMIC\(|CalculateMIC\(", 12, 22)
+
+          # === [M4] Remaining Anchors ===
+          emit_dir_grep("[M4.1] CONVERT_TO_802_3 macro definition",
+                        "embedded/include",
+                        r"#\s*define\s+CONVERT_TO_802_3\b", 2, 40)
+          emit_grep_dedup("[M4.2] ap_data.c :: rtmp_chk_tkip_mic to function tail",
+                          "embedded/ap/ap_data.c",
+                          r"rtmp_chk_tkip_mic\s*\(", 10, 65)
+          emit_grep_dedup("[M4.3] sta_data.c :: rtmp_chk_tkip_mic to function tail",
+                          "embedded/sta/sta_data.c",
+                          r"rtmp_chk_tkip_mic\s*\(", 10, 55)
+
+          # === [M5] Remaining Anchors ===
+          emit_grep_dedup("[M5.1] ap_mgmt_assoc.c :: rsnxe_ie copy sites",
+                          "embedded/fsm/ap_mgmt_assoc.c",
+                          r"rsnxe_ie", 5, 12)
+          emit_grep_dedup("[M5.2] mgmt_entrytb.c :: MacTableDeleteEntry SAE cleanup",
+                          "embedded/mgmt/mgmt_entrytb.c",
+                          r"sae_instance|set_sae_instance_removable|sae_authenticated|SaeCfg", 8, 10)
+
+          # === [M6] Critical Missing Windows ===
+          emit_grep_dedup("[M6.1] ft.c :: FT_AuthReqHandler RSN/OPEN else branch",
+                          "embedded/common/ft.c",
+                          r"FT_AuthReqRsnValidation\s*\(", 10, 48)
+          emit_grep_dedup("[M6.2] ft.c :: FT_AuthConfirmHandler shadowed result block",
+                          "embedded/common/ft.c",
+                          r"FT_AuthConfirmRsnValidation\s*\(", 18, 42)
+          emit_grep_dedup("[M6.3] ft.c :: FT_AssocReqHandler shadowed result block",
+                          "embedded/common/ft.c",
+                          r"FT_AssocReqRsnValidation\s*\(", 16, 45)
+          emit_dir_grep("[M6.4] MlmeAllocateMemory / MlmeFreeMemory definitions",
+                        "embedded",
+                        r"^(?:NDIS_STATUS|VOID|INT)\s+Mlme(?:Allocate|Free)Memory\s*\(|#\s*define\s+Mlme(?:Allocate|Free)Memory\b",
+                        2, 22)
+
+          body_text = "\n".join(out) + "\n"
+          digest = hashlib.sha256(body_text.encode("utf-8")).hexdigest()[:8]
+          final_text = (
+              f"=== FILE: 09_final_blindspot_anchors.txt | PART 1/1 | BODY_LINES: {len(out)} ===\n"
+              f"{body_text}"
+              f"=== EOF: 09_final_blindspot_anchors.txt | SHA256_8: {digest} ===\n"
+          )
+
+          out_path = "09_final_blindspot_anchors.txt"
+          with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+              f.write(final_text)
+
+          print(f"[OK] Wrote {out_path}: {len(out)+2} lines, {len(final_text.encode('utf-8'))} bytes, SHA256_8={digest}")
+          PY
+
+      - name: Upload 09 Final Blindspot Anchors
+        uses: actions/upload-artifact@v4
+        with:
+          name: 09_final_blindspot_anchors
+          path: 09_final_blindspot_anchors.txt
+          retention-days: 7
+      
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
