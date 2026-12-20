@@ -2763,19 +2763,59 @@ jobs:
             work/out/00_UPLOAD_GUIDE_09.txt
           retention-days: 7
       
-      - name: Extract final 6 micro-anchors
+      - name: Extract final 6 micro-anchors (v2 fail-fast)
         shell: bash
         run: |
           python3 - << 'PYEOF'
-          import os, re, hashlib
+          import os, re, sys, hashlib
 
-          ROOTS = {t: f"src/{t}/package/mtk/drivers/mt_wifi/src/mt_wifi" for t in ["h72","y72","c72","h73","y73","c73"]}
-          out = []
+          TREE_MAP = [
+              ("h72", "hanwckf_7672"),
+              ("y72", "yuzhii0718_7672"),
+              ("c72", "chasey_7672"),
+              ("h73", "hanwckf_7673"),
+              ("y73", "yuzhii0718_7673"),
+              ("c73", "chasey_7673"),
+          ]
+
+          def discover_roots():
+              found = {}
+              # 1) Direct expected path from 08/09 workspace layout
+              for alias, folder in TREE_MAP:
+                  cand = os.path.join("patched", folder, "mt_wifi")
+                  if os.path.isfile(os.path.join(cand, "embedded/common/ft.c")):
+                      found[alias] = cand
+              if len(found) == 6:
+                  return found
+              # 2) Fallback walk (max depth 4)
+              for root, dirs, _ in os.walk("."):
+                  depth = root.count(os.sep)
+                  if depth > 4:
+                      dirs[:] = []
+                      continue
+                  if os.path.basename(root) == "mt_wifi" and os.path.isfile(os.path.join(root, "embedded/common/ft.c")):
+                      norm = root.replace("\\", "/")
+                      for alias, folder in TREE_MAP:
+                          if folder in norm and alias not in found:
+                              found[alias] = root
+              return found
+
+          ROOTS = discover_roots()
+          missing_trees = [a for a, _ in TREE_MAP if a not in ROOTS]
+          if missing_trees:
+              print(f"ERROR: Missing mt_wifi roots for: {missing_trees}", file=sys.stderr)
+              print(f"Found roots: {ROOTS}", file=sys.stderr)
+              sys.exit(1)
+
+          out = ["=== 10 LAST MICRO ANCHORS (V2 FAIL-FAST) ==="]
+          for alias, _ in TREE_MAP:
+              out.append(f"ROOT {alias} -> {ROOTS[alias]}")
 
           def read_lines(tree, rel):
               p = os.path.join(ROOTS[tree], rel)
               if not os.path.isfile(p):
-                  return None
+                  print(f"ERROR: Required file missing: {p}", file=sys.stderr)
+                  sys.exit(2)
               with open(p, "r", encoding="utf-8", errors="replace") as f:
                   return f.readlines()
 
@@ -2784,9 +2824,6 @@ jobs:
               seen = {}
               for t in trees:
                   ls = read_lines(t, rel)
-                  if not ls:
-                      out.append(f"[MISSING] {t}:{rel}")
-                      continue
                   a = max(1, s); b = min(len(ls), e)
                   chunk = "".join(ls[a-1:b])
                   h = hashlib.sha256(chunk.encode()).hexdigest()[:8]
@@ -2798,15 +2835,12 @@ jobs:
                       for idx in range(a, b+1):
                           out.append(f"{idx:5d}: {ls[idx-1].rstrip()}")
 
-          def dump_regex(tag, trees, rel, pat, before, after, max_hits=3):
+          def dump_regex(tag, trees, rel, pat, before, after, max_hits=4):
               out.append(f"\n## [{tag}] {rel} | REGEX: {pat}")
               rx = re.compile(pat)
               seen = {}
               for t in trees:
                   ls = read_lines(t, rel)
-                  if not ls:
-                      out.append(f"[MISSING] {t}:{rel}")
-                      continue
                   hits = [i+1 for i, l in enumerate(ls) if rx.search(l)][:max_hits]
                   if not hits:
                       out.append(f"[NO_MATCH] {t}:{rel}")
@@ -2823,53 +2857,60 @@ jobs:
                           for idx in range(a, b+1):
                               out.append(f"{idx:5d}: {ls[idx-1].rstrip()}")
 
-          def grep_dir(tag, trees, subdir, pat, ctx=3):
+          def grep_dir(tag, trees, subdir, pat, ctx=3, max_hits=20):
               out.append(f"\n## [{tag}] DIR={subdir} | REGEX: {pat}")
               rx = re.compile(pat)
               for t in trees:
                   base = os.path.join(ROOTS[t], subdir)
-                  found = False
+                  if not os.path.isdir(base):
+                      print(f"ERROR: Missing dir: {base}", file=sys.stderr)
+                      sys.exit(2)
+                  hits = 0
                   for r, _, fs in os.walk(base):
                       for fn in sorted(fs):
-                          if not fn.endswith((".c", ".h")): continue
+                          if not fn.endswith((".c", ".h")):
+                              continue
                           fp = os.path.join(r, fn)
                           rel = os.path.relpath(fp, ROOTS[t])
                           with open(fp, "r", encoding="utf-8", errors="replace") as f:
                               ls = f.readlines()
                           for i, l in enumerate(ls):
                               if rx.search(l):
-                                  found = True
-                                  a = max(1, i+1-ctx); b = min(len(ls), i+1+ctx)
-                                  out.append(f"[HIT] {t}:{rel} L{a}-L{b}")
-                                  for idx in range(a, b+1):
-                                      out.append(f"{idx:5d}: {ls[idx-1].rstrip()}")
-                  if not found:
+                                  hits += 1
+                                  if hits <= max_hits:
+                                      a = max(1, i+1-ctx); b = min(len(ls), i+1+ctx)
+                                      out.append(f"[HIT] {t}:{rel} L{a}-L{b}")
+                                      for idx in range(a, b+1):
+                                          out.append(f"{idx:5d}: {ls[idx-1].rstrip()}")
+                  if hits == 0:
                       out.append(f"[NO_MATCH] {t}:{subdir}")
+                  elif hits > max_hits:
+                      out.append(f"[TRUNCATED] {t}:{subdir} total_hits={hits}")
 
-          # B1: ft.c parse_ft_ie + FT_FillFtIeInfo tail + FT_AuthConfirmHandler outer result..return
-          dump_regex("B1.1", ["h72","h73","c73"], "embedded/common/ft.c", r"parse_ft_ie\s*\(", 2, 45, 2)
+          # B1: ft.c parse_ft_ie + FT_FillFtIeInfo tail + FT_AuthConfirmHandler full body
+          grep_dir("B1.1", ["h72","h73"], "embedded", r"parse_ft_ie\s*\(", ctx=12, max_hits=6)
           dump_range("B1.2", ["h72","h73","c73"], "embedded/common/ft.c", 2555, 2675)
-          dump_regex("B1.3", ["h72","h73","c73"], "embedded/common/ft.c", r"FT_AuthConfirmHandler\s*\(", 2, 95, 2)
+          dump_regex("B1.3", ["h72","h73","c73"], "embedded/common/ft.c", r"FT_AuthConfirmHandler\s*\(", 2, 115, 2)
 
-          # B2: cmm_wpa.c WPAStart4WayHS real signature/callers
-          dump_regex("B2", ["h72","h73","c73"], "embedded/security/cmm_wpa.c", r"WPAStart4WayHS\s*\(", 3, 45, 3)
+          # B2: WPAStart4WayHS across embedded/
+          grep_dir("B2", ["h72","h73","c73"], "embedded", r"WPAStart4WayHS", ctx=6, max_hits=12)
 
           # B3: cmm_wpa_adhoc.c function signature around L192 & Adhoc_WpaEAPOLKeyAction tail
           dump_range("B3.1", ["h72","c73"], "embedded/security/cmm_wpa_adhoc.c", 150, 215)
           dump_range("B3.2", ["h72","c73"], "embedded/security/cmm_wpa_adhoc.c", 275, 345)
 
-          # B4: IE_LISTS rsnxe_ie field + c73 prev struct/init + h72/h73 LabelOK
-          grep_dir("B4.1", ["h72","c73"], "embedded/include", r"rsnxe_ie\s*\[", 3)
-          dump_range("B4.2", ["c73"], "embedded/ap/ap_mgmt_assoc.c", 1590, 1630)
-          dump_range("B4.3", ["c73"], "embedded/ap/ap_mgmt_assoc.c", 2065, 2125)
-          dump_regex("B4.4", ["h72","h73"], "embedded/ap/ap_mgmt_assoc.c", r"^\s*LabelOK\s*:", 15, 35, 2)
+          # B4: IE_LISTS rsnxe_ie + MAX_LEN_OF_RSNXEIE + c73 prev init upper + h72/h73 LabelOK
+          grep_dir("B4.1", ["h72","c73"], "embedded/include", r"rsnxe_ie\s*\[|MAX_LEN_OF_RSNXEIE", ctx=3, max_hits=10)
+          dump_range("B4.2", ["c73"], "embedded/fsm/ap_mgmt_assoc.c", 2065, 2102)
+          dump_regex("B4.3", ["h72","h73"], "embedded/fsm/ap_mgmt_assoc.c", r"^\s*LabelOK\s*:", 15, 35, 2)
 
-          # B5: ap_data.c / sta_data.c local decls (bFragment/pFragment)
-          dump_regex("B5.1", ["h72","h73","c73"], "embedded/ap/ap_data.c", r"bFragment\s*=|pFragment\s*=", 15, 10, 4)
-          dump_regex("B5.2", ["h72","h73","c73"], "embedded/sta/sta_data.c", r"bFragment\s*=|pFragment\s*=", 15, 10, 4)
+          # B5: ap_data.c / sta_data.c bFragment / pFragment declarations & usages
+          dump_regex("B5.1", ["h72","h73","c73"], "embedded/ap/ap_data.c", r"\bbFragment\b|\bpFragment\b", 4, 4, 8)
+          dump_regex("B5.2", ["h72","h73","c73"], "embedded/sta/sta_data.c", r"\bbFragment\b|\bpFragment\b", 4, 4, 8)
 
-          # B6: c73 SAE cleanup location
-          grep_dir("B6", ["c73"], "embedded", r"delete_saeinstance_entry|sae_instance_del", 4)
+          # B6: c73 SAE cleanup location + mgmt_entrytb.c mac_entry_disconn_act context
+          grep_dir("B6.1", ["c73"], "embedded", r"delete_saeinstance_entry|sae_instance_del", ctx=4, max_hits=10)
+          dump_regex("B6.2", ["h72","c73"], "embedded/mgmt/mgmt_entrytb.c", r"mac_entry_disconn_act\s*\(", 6, 15, 3)
 
           body = "\n".join(out).lstrip("\n") + "\n"
           lines = body.splitlines()
@@ -2880,10 +2921,12 @@ jobs:
               if cur and cur_b + b > max_bytes:
                   parts.append(cur); cur = []; cur_b = 0
               cur.append(ln); cur_b += b
-          if cur: parts.append(cur)
+          if cur:
+              parts.append(cur)
 
           os.makedirs("out_10", exist_ok=True)
           total = len(parts)
+          print(f"10 Last Micro Anchors (v2): {total} file(s), total_body_lines={len(lines)}")
           for i, pl in enumerate(parts, 1):
               pbody = "\n".join(pl) + "\n"
               sha8 = hashlib.sha256(pbody.encode()).hexdigest()[:8]
@@ -2897,7 +2940,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 10_last_micro_anchors
+          name: 10_last_micro_anchors_v2
           path: out_10/
       
       - name: Upload Post-Patch 6-Tree Audit Artifacts
