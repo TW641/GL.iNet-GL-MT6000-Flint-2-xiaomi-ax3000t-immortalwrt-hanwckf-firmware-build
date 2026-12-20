@@ -3353,7 +3353,31 @@ jobs:
             "https://raw.githubusercontent.com/${GH_REPO}/master/12_m4_m6_exact_anchors.py" \
             -o "${SCRIPT}"
           test -s "${SCRIPT}"
+
+          MARKER="$(mktemp)"
+          trap 'rm -f "${MARKER}"' EXIT
+          sleep 1
+          touch "${MARKER}"
+          sleep 1
+
           python3 "${SCRIPT}"
+
+          if [[ -z "$(find out_12 -type f -print -quit)" ]]; then
+            echo "WARNING: out_12/ is empty; locating files written by script..."
+            while IFS= read -r -d '' f; do
+              echo "Found generated file: ${f}"
+              cp -v "${f}" out_12/
+            done < <(find . -maxdepth 4 -type f -newer "${MARKER}" ! -path './out_12/*' ! -path './12_m4_m6_exact_anchors.py' -print0)
+          fi
+
+          echo "=== Contents of out_12/ ==="
+          ls -la out_12/
+          if [[ -z "$(find out_12 -type f -print -quit)" ]]; then
+            echo "ERROR: Script exited 0 but generated no files anywhere in workspace." >&2
+            echo "=== Script output path hints ===" >&2
+            grep -nE 'out_dir|write_text|open\(|Path\(|mkdir' "${SCRIPT}" | tail -n 40 >&2 || true
+            exit 1
+          fi
 
       - name: 12b) Upload M4-M6 exact anchors
         uses: actions/upload-artifact@v4
