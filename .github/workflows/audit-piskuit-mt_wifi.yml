@@ -1801,7 +1801,696 @@ jobs:
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f work/out/00_UPLOAD_GUIDE_07.txt ]; then
             { echo "### 07 Final Gaps Upload Guide"; echo '```text'; cat work/out/00_UPLOAD_GUIDE_07.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
-          
+
+      - name: 08 - Extract M3-M7 Zero-Fuzz Anchors (All 6 Trees)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/out
+          rm -f work/out/08_m3_m7_anchors_p*.txt work/out/00_UPLOAD_GUIDE_08.txt
+          python3 - <<'PYEOF'
+          import os
+          import re
+          import hashlib
+          from collections import OrderedDict
+
+          WORK_DIR = "work"
+          OUT_DIR = os.path.join(WORK_DIR, "out")
+          MAX_PART_BYTES = 26500
+          MAX_BATCH_BYTES = 95000
+          MAX_FILES_PER_BATCH = 4
+
+          def sha8(text):
+              return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:8]
+
+          def read_lines(path):
+              with open(path, "r", encoding="utf-8", errors="replace") as f:
+                  return f.read().splitlines()
+
+          def strip_c_comments_and_strings(line, in_block):
+              out = []
+              i = 0
+              n = len(line)
+              in_str = None
+              while i < n:
+                  if in_block:
+                      end = line.find("*/", i)
+                      if end == -1:
+                          return "".join(out), True
+                      i = end + 2
+                      in_block = False
+                  elif in_str:
+                      if line[i] == "\\" and i + 1 < n:
+                          i += 2
+                      elif line[i] == in_str:
+                          in_str = None
+                          i += 1
+                      else:
+                          i += 1
+                  else:
+                      if line.startswith("/*", i):
+                          in_block = True
+                          i += 2
+                      elif line.startswith("//", i):
+                          break
+                      elif line[i] in ('"', "'"):
+                          in_str = line[i]
+                          i += 1
+                      else:
+                          out.append(line[i])
+                          i += 1
+              return "".join(out), in_block
+
+          def canonical_label(rel_path):
+              low = rel_path.lower()
+              repo = None
+              if "hanwckf" in low or re.search(r'(^|[/_\-])h7[23]($|[/_\-])', low):
+                  repo = "h"
+              elif "yuzhii" in low or re.search(r'(^|[/_\-])y7[23]($|[/_\-])', low):
+                  repo = "y"
+              elif "chasey" in low or re.search(r'(^|[/_\-])c7[23]($|[/_\-])', low):
+                  repo = "c"
+              ver = None
+              if "7672" in low or re.search(r'(^|[/_\-])[hyc]72($|[/_\-])', low):
+                  ver = "72"
+              elif "7673" in low or re.search(r'(^|[/_\-])[hyc]73($|[/_\-])', low):
+                  ver = "73"
+              if repo and ver:
+                  return f"{repo}{ver}"
+              return rel_path.replace("/", "_")
+
+          TREE_ORDER = {"h72": 0, "y72": 1, "c72": 2, "h73": 3, "y73": 4, "c73": 5}
+
+          def discover_trees():
+              found = []
+              seen_real = set()
+              for root, dirs, files in os.walk(WORK_DIR, followlinks=True):
+                  real = os.path.realpath(root)
+                  if real in seen_real:
+                      dirs[:] = []
+                      continue
+                  seen_real.add(real)
+                  dirs[:] = sorted(d for d in dirs if d not in (".git", "out"))
+                  if os.path.isfile(os.path.join(root, "embedded", "sta", "sanity.c")):
+                      rel = os.path.relpath(root, WORK_DIR)
+                      found.append((rel, root))
+                      dirs[:] = []
+              selected = list(found)
+              if len(selected) > 6:
+                  patched = [
+                      x for x in selected
+                      if not re.search(r'(^|[/_\-])(orig|unpatched|upstream|clean|raw|base)($|[/_\-])', x[0], re.I)
+                  ]
+                  if len(patched) >= 6:
+                      selected = patched
+              labeled = []
+              seen_labels = {}
+              for rel, root in selected:
+                  lbl = canonical_label(rel)
+                  if lbl in seen_labels:
+                      seen_labels[lbl] += 1
+                      lbl = f"{lbl}_{seen_labels[lbl]}"
+                  else:
+                      seen_labels[lbl] = 1
+                  labeled.append((lbl, rel, root))
+              labeled.sort(key=lambda x: (TREE_ORDER.get(x[0], 99), x[0], x[1]))
+              return labeled, found
+
+          def discover_patch_dirs():
+              pdirs = []
+              seen_real = set()
+              for root, dirs, files in os.walk(WORK_DIR, followlinks=True):
+                  real = os.path.realpath(root)
+                  if real in seen_real:
+                      dirs[:] = []
+                      continue
+                  seen_real.add(real)
+                  dirs[:] = sorted(d for d in dirs if d not in (".git", "out"))
+                  patch_files = sorted(f for f in files if f.endswith(".patch"))
+                  if patch_files and (
+                      "patch" in os.path.basename(root).lower()
+                      or "mt_wifi" in root.lower()
+                      or "mt79" in root.lower()
+                  ):
+                      pdirs.append((os.path.relpath(root, WORK_DIR), root, patch_files))
+              pdirs.sort(key=lambda x: x[0])
+              return pdirs
+
+          def find_c_func(lines, func_name, max_lines=260, before=2, after=2):
+              pat = re.compile(r'\b' + re.escape(func_name) + r'\s*\(')
+              for idx, line in enumerate(lines):
+                  if not pat.search(line):
+                      continue
+                  stripped = line.strip()
+                  if stripped.startswith(("//", "*", "/*", "#")):
+                      continue
+                  if stripped.endswith(";") and "{" not in line:
+                      continue
+                  brace_idx = None
+                  for j in range(idx, min(len(lines), idx + 16)):
+                      if "{" in lines[j]:
+                          brace_idx = j
+                          break
+                      if lines[j].strip().endswith(";"):
+                          break
+                  if brace_idx is None:
+                      continue
+                  sig_start = idx
+                  for k in range(max(0, idx - 3), idx):
+                      if re.match(
+                          r'^(static\s+)?(inline\s+)?(VOID|INT|INT32|UINT|UINT8|UINT16|UINT32|BOOLEAN|NDIS_STATUS|ULONG|UCHAR|int|void|bool|STATUS)\b',
+                          lines[k].strip(),
+                      ):
+                          sig_start = k
+                          break
+                  depth = 0
+                  in_block = False
+                  end_idx = brace_idx
+                  for j in range(brace_idx, min(len(lines), brace_idx + max_lines)):
+                      clean, in_block = strip_c_comments_and_strings(lines[j], in_block)
+                      depth += clean.count("{") - clean.count("}")
+                      end_idx = j
+                      if depth <= 0 and j >= brace_idx:
+                          break
+                  s = max(0, sig_start - before)
+                  e = min(len(lines), end_idx + 1 + after)
+                  return (s + 1, e, lines[s:e])
+              return None
+
+          def find_struct_def(lines, type_name, max_lines=180):
+              base = type_name.lstrip("_")
+              pat = re.compile(
+                  r'\bstruct\s+(?:GNU_PACKED\s+|__packed\s+)?_?' + re.escape(base) + r'_?\b'
+              )
+              for idx, line in enumerate(lines):
+                  if not pat.search(line):
+                      continue
+                  if line.strip().endswith(";") and "{" not in line:
+                      continue
+                  brace_idx = None
+                  for j in range(idx, min(len(lines), idx + 5)):
+                      if "{" in lines[j]:
+                          brace_idx = j
+                          break
+                      if ";" in lines[j]:
+                          break
+                  if brace_idx is None:
+                      continue
+                  depth = 0
+                  in_block = False
+                  end_idx = brace_idx
+                  for j in range(brace_idx, min(len(lines), brace_idx + max_lines)):
+                      clean, in_block = strip_c_comments_and_strings(lines[j], in_block)
+                      depth += clean.count("{") - clean.count("}")
+                      end_idx = j
+                      if depth <= 0 and j >= brace_idx:
+                          break
+                  s = max(0, idx - 1)
+                  e = min(len(lines), end_idx + 2)
+                  return (s + 1, e, lines[s:e])
+              tpat = re.compile(r'}\s*(?:GNU_PACKED\s+)?' + re.escape(base) + r'\b')
+              for idx, line in enumerate(lines):
+                  if not tpat.search(line):
+                      continue
+                  depth = 0
+                  start_idx = idx
+                  for j in range(idx, max(-1, idx - max_lines), -1):
+                      clean, _ = strip_c_comments_and_strings(lines[j], False)
+                      depth += clean.count("}") - clean.count("{")
+                      start_idx = j
+                      if depth <= 0 and ("struct" in lines[j] or (j > 0 and "struct" in lines[j - 1])):
+                          if "struct" not in lines[j] and j > 0:
+                              start_idx = j - 1
+                          break
+                  s = max(0, start_idx - 1)
+                  e = min(len(lines), idx + 2)
+                  return (s + 1, e, lines[s:e])
+              return None
+
+          def find_pattern_windows(lines, pattern, before=15, after=25, max_hits=10):
+              rx = re.compile(pattern)
+              hits = []
+              for idx, line in enumerate(lines):
+                  if rx.search(line):
+                      s = max(0, idx - before)
+                      e = min(len(lines), idx + 1 + after)
+                      if hits and s <= hits[-1][1]:
+                          hits[-1] = (hits[-1][0], max(hits[-1][1], e))
+                      else:
+                          hits.append((s, e))
+                      if len(hits) >= max_hits:
+                          break
+              return [(s + 1, e, lines[s:e]) for s, e in hits]
+
+          def search_include_struct(tree_root, type_name, max_lines=180):
+              inc_dir = os.path.join(tree_root, "embedded", "include")
+              if not os.path.isdir(inc_dir):
+                  return None
+              for r, ds, fs in os.walk(inc_dir):
+                  ds.sort()
+                  for fn in sorted(fs):
+                      if not fn.endswith(".h"):
+                          continue
+                      p = os.path.join(r, fn)
+                      res = find_struct_def(read_lines(p), type_name, max_lines=max_lines)
+                      if res:
+                          return (os.path.relpath(p, tree_root), res[0], res[1], res[2])
+              return None
+
+          def search_grep_tree(tree_root, pattern, subdirs=("embedded",), before=5, after=5, max_hits=40):
+              results = []
+              for sub in subdirs:
+                  base = os.path.join(tree_root, sub)
+                  if not os.path.isdir(base):
+                      continue
+                  for r, ds, fs in os.walk(base):
+                      ds.sort()
+                      for fn in sorted(fs):
+                          if not fn.endswith((".c", ".h")):
+                              continue
+                          p = os.path.join(r, fn)
+                          wins = find_pattern_windows(read_lines(p), pattern, before=before, after=after, max_hits=10)
+                          if wins:
+                              rel = os.path.relpath(p, tree_root)
+                              for s, e, blk in wins:
+                                  results.append((rel, s, e, blk))
+                                  if len(results) >= max_hits:
+                                      return results
+              return results
+
+          def format_numbered(start_line, blk):
+              return "\n".join(f"{start_line + i:5d}: {l}" for i, l in enumerate(blk))
+
+          def emit_dedup_blocks(out_lines, title, per_tree_items):
+              out_lines.append(f"\n### {title}")
+              if not per_tree_items:
+                  out_lines.append("NONE")
+                  return
+              seen = OrderedDict()
+              for lbl, rel, s, e, blk in per_tree_items:
+                  if blk is None:
+                      out_lines.append(f"[{lbl}] {rel}: NOT_FOUND")
+                      continue
+                  raw = "\n".join(blk)
+                  h = sha8(raw)
+                  if h in seen:
+                      flbl, frel, fs, fe = seen[h]
+                      off = s - fs
+                      out_lines.append(
+                          f"[IDENTICAL] {lbl}:{rel} L{s}-L{e} sha8={h} (== {flbl}:{frel} L{fs}-L{fe}, offset={off:+d})"
+                      )
+                  else:
+                      seen[h] = (lbl, rel, s, e)
+                      out_lines.append(f"[UNIQUE] {lbl}:{rel} L{s}-L{e} sha8={h}")
+                      out_lines.append(format_numbered(s, blk))
+
+          def main():
+              trees, all_found = discover_trees()
+              pdirs = discover_patch_dirs()
+              tree_map = OrderedDict((lbl, (rel, root)) for lbl, rel, root in trees)
+              out = []
+
+              out.append("=== 08 M3-M7 ZERO-FUZZ ANCHORS (DEDUP-EXACT, ALL 6 TREES) ===")
+
+              # [0] INVENTORY
+              out.append("\n## [0] WORKSPACE TREE & PATCH DIRECTORY INVENTORY")
+              out.append(f"Discovered mt_wifi roots (raw={len(all_found)}, selected={len(trees)}):")
+              for rel, _ in all_found:
+                  out.append(f"  RAW_ROOT: {rel}")
+              for lbl, rel, _ in trees:
+                  out.append(f"  SELECTED: {lbl} -> {rel}")
+
+              out.append(f"\nDiscovered patch directories ({len(pdirs)}):")
+              for rel, root, pfiles in pdirs:
+                  out.append(f"  PATCH_DIR: {rel} | count={len(pfiles)} | last3={pfiles[-3:]}")
+                  sample = pfiles[-1]
+                  slines = read_lines(os.path.join(root, sample))
+                  hdr = [l for l in slines[:20] if l.startswith(("--- ", "+++ ", "diff ", "Index:"))][:6]
+                  if not hdr:
+                      hdr = slines[:6]
+                  out.append(f"    SAMPLE_HDR ({sample}):")
+                  for hl in hdr:
+                      out.append(f"      {hl}")
+
+              mk_hits = []
+              for r, ds, fs in os.walk(WORK_DIR):
+                  ds[:] = sorted(d for d in ds if d not in (".git", "out"))
+                  for fn in sorted(fs):
+                      if fn == "Makefile" or fn.endswith(".mk"):
+                          p = os.path.join(r, fn)
+                          rel = os.path.relpath(p, WORK_DIR)
+                          for idx, line in enumerate(read_lines(p), 1):
+                              if re.search(r'(patches-76|7672|7673|7661)', line):
+                                  mk_hits.append(f"  {rel}:{idx}: {line.strip()}")
+                                  if len(mk_hits) >= 35:
+                                      break
+                  if len(mk_hits) >= 35:
+                      break
+              out.append("\nMakefile patch-dir references:")
+              out.extend(mk_hits if mk_hits else ["  NONE"])
+
+              # [1] M3 ANCHORS (cmm_wpa.c & Security Structs)
+              out.append("\n## [1] M3 ANCHORS (cmm_wpa.c & SECURITY STRUCTS)")
+
+              for sname in ("HANDSHAKE_PROFILE", "KEY_DESCRIPTER", "EAPOL_PACKET"):
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      res = search_include_struct(root, sname, max_lines=100)
+                      items.append((lbl, res[0], res[1], res[2], res[3]) if res else (lbl, "embedded/include/*.h", 0, 0, None))
+                  emit_dedup_blocks(out, f"1.1 struct {sname}", items)
+
+              if "c73" in tree_map:
+                  out.append("\n### 1.2 c73 RequestReplayValid / RequestReplayCounter usages")
+                  hits = search_grep_tree(tree_map["c73"][1], r'RequestReplay(Valid|Counter)', before=4, after=5, max_hits=25)
+                  for rel, s, e, blk in hits:
+                      out.append(f"[c73] {rel} L{s}-L{e}")
+                      out.append(format_numbered(s, blk))
+
+              for lbl in ("h72", "h73"):
+                  if lbl in tree_map:
+                      out.append(f"\n### 1.3 {lbl} Handshake reset / ReplayCounter sites")
+                      hits = search_grep_tree(
+                          tree_map[lbl][1],
+                          r'(ZeroMemory|os_zero_mem)\s*\([^;]*Handshake|Handshake\.ReplayCounter',
+                          subdirs=("embedded/security",),
+                          before=2, after=3, max_hits=20,
+                      )
+                      for rel, s, e, blk in hits:
+                          out.append(f"[{lbl}] {rel} L{s}-L{e}")
+                          out.append(format_numbered(s, blk))
+
+              inc_items, mic_items, rsne_items, eapol_items = [], [], [], []
+              for lbl, (_, root) in tree_map.items():
+                  rel = "embedded/security/cmm_wpa.c"
+                  p = os.path.join(root, rel)
+                  if not os.path.isfile(p):
+                      continue
+                  lines = read_lines(p)
+                  inc_items.append((lbl, rel, 1, min(45, len(lines)), lines[:45]))
+                  r_mic = find_c_func(lines, "WPACalculateMIC", max_lines=95, before=2, after=2)
+                  mic_items.append((lbl, rel, r_mic[0], r_mic[1], r_mic[2]) if r_mic else (lbl, rel, 0, 0, None))
+                  if lbl in ("h72", "y72", "c72"):
+                      r_rsne = find_c_func(lines, "wpa_rsne_sanity", max_lines=150, before=2, after=2)
+                      rsne_items.append((lbl, rel, r_rsne[0], r_rsne[1], r_rsne[2]) if r_rsne else (lbl, rel, 0, 0, None))
+                  r_eap = find_c_func(lines, "WpaEAPOLKeyAction", max_lines=240, before=2, after=2)
+                  eapol_items.append((lbl, rel, r_eap[0], r_eap[1], r_eap[2]) if r_eap else (lbl, rel, 0, 0, None))
+              emit_dedup_blocks(out, "1.4a cmm_wpa.c includes (L1-45)", inc_items)
+              emit_dedup_blocks(out, "1.4b WPACalculateMIC (verify 0-offset across 6 trees)", mic_items)
+              emit_dedup_blocks(out, "1.5 wpa_rsne_sanity (7672 trees)", rsne_items)
+              emit_dedup_blocks(out, "1.6 WpaEAPOLKeyAction (all 6 trees)", eapol_items)
+
+              if "c73" in tree_map:
+                  rel = "embedded/security/cmm_wpa.c"
+                  lines = read_lines(os.path.join(tree_map["c73"][1], rel))
+                  for fn in ("wpa_key_desc_ver", "wpa_pair_msg1_ready", "wpa_key_request_valid"):
+                      r = find_c_func(lines, fn, max_lines=110, before=2, after=2)
+                      emit_dedup_blocks(out, f"1.7 c73 {fn}", [("c73", rel, r[0], r[1], r[2]) if r else ("c73", rel, 0, 0, None)])
+              for lbl in ("h72", "h73"):
+                  if lbl in tree_map:
+                      hits = search_grep_tree(
+                          tree_map[lbl][1],
+                          r'wpa_key_desc_ver|LEN_KEY_DESC_MIC_MAX|LENGTH_EAPOL_H|LENGTH_EAPOL_KEY_MSG',
+                          subdirs=("embedded/include", "embedded/security"),
+                          before=1, after=1, max_hits=15,
+                      )
+                      out.append(f"\n### 1.8 {lbl} EAPOL key macros / wpa_key_desc_ver")
+                      for rel, s, e, blk in hits:
+                          out.append(f"[{lbl}] {rel} L{s}-L{e}")
+                          out.append(format_numbered(s, blk))
+
+              # [2] M4 ANCHORS (RX_BLK / FRAGMENT_FRAME / de_fragment_data_pkt callers / cmm_data.c)
+              out.append("\n## [2] M4 ANCHORS (RX_BLK, FRAGMENT_FRAME, DEFRAG & A-MSDU)")
+              for sname in ("RX_BLK", "FRAGMENT_FRAME"):
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      res = search_include_struct(root, sname, max_lines=160)
+                      items.append((lbl, res[0], res[1], res[2], res[3]) if res else (lbl, "embedded/include/*.h", 0, 0, None))
+                  emit_dedup_blocks(out, f"2.1 struct {sname}", items)
+
+              items = []
+              for lbl, (_, root) in tree_map.items():
+                  hits = search_grep_tree(root, r'#define\s+RESET_FRAGFRAME', subdirs=("embedded/include",), before=1, after=12, max_hits=2)
+                  if hits:
+                      rel, s, e, blk = hits[0]
+                      items.append((lbl, rel, s, e, blk))
+                  else:
+                      items.append((lbl, "embedded/include/*.h", 0, 0, None))
+              emit_dedup_blocks(out, "2.2 RESET_FRAGFRAME macro", items)
+
+              call_groups = OrderedDict()
+              for lbl, (_, root) in tree_map.items():
+                  hits = search_grep_tree(
+                      root,
+                      r'\bde_fragment_data_pkt\s*\(',
+                      subdirs=("embedded/ap", "embedded/sta", "embedded/common"),
+                      before=18, after=45, max_hits=12,
+                  )
+                  idx_non_cmm = 0
+                  for rel, s, e, blk in hits:
+                      if rel.endswith("cmm_data.c"):
+                          continue
+                      key = f"{rel}#{idx_non_cmm}"
+                      idx_non_cmm += 1
+                      call_groups.setdefault(key, []).append((lbl, rel, s, e, blk))
+              for key, items in call_groups.items():
+                  emit_dedup_blocks(out, f"2.3 de_fragment_data_pkt caller {key}", items)
+
+              for fn, mlen in (("de_fragment_data_pkt", 240), ("deaggregate_amsdu_announce", 190)):
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      rel = "embedded/common/cmm_data.c"
+                      p = os.path.join(root, rel)
+                      if not os.path.isfile(p):
+                          continue
+                      r = find_c_func(read_lines(p), fn, max_lines=mlen, before=2, after=2)
+                      items.append((lbl, rel, r[0], r[1], r[2]) if r else (lbl, rel, 0, 0, None))
+                  emit_dedup_blocks(out, f"2.4 cmm_data.c {fn}", items)
+
+              # [3] M5 ANCHORS (SAE / PMKSA / OWE / ECC / ADD_HT / AUTH PMF)
+              out.append("\n## [3] M5 ANCHORS (SAE, OWE, ECC, ADD_HT, ASSOC & AUTH PMF)")
+              if "c73" in tree_map:
+                  out.append("\n### 3.1 c73 sae_authenticated / is_sae complete references")
+                  hits = search_grep_tree(tree_map["c73"][1], r'\b(sae_authenticated|is_sae)\b', before=6, after=8, max_hits=35)
+                  for rel, s, e, blk in hits:
+                      out.append(f"[c73] {rel} L{s}-L{e}")
+                      out.append(format_numbered(s, blk))
+
+              for sname in ("SECURITY_CONFIG", "BSSID_INFO", "PMKID_CACHE"):
+                  items = []
+                  for lbl in ("h72", "h73", "c73"):
+                      if lbl not in tree_map:
+                          continue
+                      res = search_include_struct(tree_map[lbl][1], sname, max_lines=160)
+                      if res:
+                          rel, s, e, blk = res
+                          if len(blk) > 70:
+                              keep = set(range(0, 6)) | set(range(len(blk) - 18, len(blk)))
+                              for i, l in enumerate(blk):
+                                  if re.search(r'(sae|pmk|Handshake|PMF|rsn|akm)', l, re.I):
+                                      for j in range(max(0, i - 2), min(len(blk), i + 3)):
+                                          keep.add(j)
+                              compact = [f"L{s+i}: {blk[i]}" for i in sorted(keep)]
+                              items.append((lbl, rel, s, e, compact))
+                          else:
+                              items.append((lbl, rel, s, e, blk))
+                      else:
+                          items.append((lbl, "embedded/include/*.h", 0, 0, None))
+                  emit_dedup_blocks(out, f"3.2 struct {sname}", items)
+
+              items = []
+              for lbl in ("h72", "y72", "c72"):
+                  if lbl not in tree_map:
+                      continue
+                  rel = "embedded/common/cmm_info_element.c"
+                  p = os.path.join(tree_map[lbl][1], rel)
+                  if os.path.isfile(p):
+                      r = find_c_func(read_lines(p), "parse_ht_info_ie", max_lines=65, before=2, after=2)
+                      items.append((lbl, rel, r[0], r[1], r[2]) if r else (lbl, rel, 0, 0, None))
+              emit_dedup_blocks(out, "3.3 cmm_info_element.c parse_ht_info_ie (7672)", items)
+
+              for fn in ("owe_pmkid_ecdh_process", "process_ecdh_element"):
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      rel = "embedded/security/owe.c"
+                      p = os.path.join(root, rel)
+                      if os.path.isfile(p):
+                          r = find_c_func(read_lines(p), fn, max_lines=150, before=2, after=2)
+                          items.append((lbl, rel, r[0], r[1], r[2]) if r else (lbl, rel, 0, 0, None))
+                  emit_dedup_blocks(out, f"3.4 owe.c {fn}", items)
+
+              items = []
+              for lbl, (_, root) in tree_map.items():
+                  rel = "embedded/security/ecc.c"
+                  p = os.path.join(root, rel)
+                  if os.path.isfile(p):
+                      wins = find_pattern_windows(read_lines(p), r'ecc_point_find_by_x\s*\(', before=12, after=18, max_hits=3)
+                      for s, e, blk in wins:
+                          items.append((lbl, rel, s, e, blk))
+              emit_dedup_blocks(out, "3.5 ecc.c ecc_point_find_by_x call sites", items)
+
+              assoc_pats = [
+                  ("3.6a ap_mgmt_assoc.c IE_ADD_HT & IE_WLAN_EXTENSION/ECDH", r'case\s+IE_ADD_HT:|case\s+IE_EXTENSION_ID_ECDH:', 12, 24),
+                  ("3.6b ap_mgmt_assoc.c MacTableDeleteEntry / cross-BSS", r'MacTableDeleteEntry\s*\(', 16, 12),
+                  ("3.6c ap_mgmt_assoc.c SAE / PMKID check", r'IS_AKM_SAE|sae_authenticated|PMKID', 8, 16),
+              ]
+              for title, pat, b, a in assoc_pats:
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      rel = "embedded/fsm/ap_mgmt_assoc.c"
+                      p = os.path.join(root, rel)
+                      if os.path.isfile(p):
+                          wins = find_pattern_windows(read_lines(p), pat, before=b, after=a, max_hits=8)
+                          for s, e, blk in wins:
+                              items.append((lbl, rel, s, e, blk))
+                  emit_dedup_blocks(out, title, items)
+
+              items = []
+              for lbl, (_, root) in tree_map.items():
+                  rel = "embedded/fsm/ap_mgmt_auth.c"
+                  p = os.path.join(root, rel)
+                  if os.path.isfile(p):
+                      wins = find_pattern_windows(
+                          read_lines(p),
+                          r'MacTableLookup\s*\(|twt_resource_release_at_link_down|map_a4_peer_disable|PMF_PerformSaQueryAction|ba_session_tear_down_all',
+                          before=10, after=20, max_hits=12,
+                      )
+                      for s, e, blk in wins:
+                          items.append((lbl, rel, s, e, blk))
+              emit_dedup_blocks(out, "3.7a ap_mgmt_auth.c MacTableLookup / TWT / BA / A4 / PMF windows", items)
+
+              items = []
+              for lbl, (_, root) in tree_map.items():
+                  rel = "embedded/fsm/ap_mgmt_auth.c"
+                  p = os.path.join(root, rel)
+                  if os.path.isfile(p):
+                      r = find_c_func(read_lines(p), "ap_peer_auth_confirm_action", max_lines=160, before=2, after=2)
+                      items.append((lbl, rel, r[0], r[1], r[2]) if r else (lbl, rel, 0, 0, None))
+              emit_dedup_blocks(out, "3.7b ap_mgmt_auth.c ap_peer_auth_confirm_action", items)
+
+              # [4] M6 ANCHORS (FT_MIC_CONTENT, FT_INFO, FT RSNIE, ft.c)
+              out.append("\n## [4] M6 ANCHORS (FT_MIC_CONTENT, FT_INFO, FT RSNIE, ft.c)")
+              for sname in ("FT_MIC_CONTENT", "FT_INFO"):
+                  items = []
+                  for lbl in ("h72", "h73", "c73"):
+                      if lbl not in tree_map:
+                          continue
+                      res = search_include_struct(tree_map[lbl][1], sname, max_lines=90)
+                      items.append((lbl, res[0], res[1], res[2], res[3]) if res else (lbl, "embedded/include/*.h", 0, 0, None))
+                  emit_dedup_blocks(out, f"4.1 struct {sname}", items)
+
+              for rel in ("embedded/fsm/ap_mgmt_auth.c", "embedded/common/ft.c"):
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      p = os.path.join(root, rel)
+                      if os.path.isfile(p):
+                          wins = find_pattern_windows(read_lines(p), r'RSN_IE|RSNIE_Len', before=8, after=12, max_hits=6)
+                          for s, e, blk in wins:
+                              items.append((lbl, rel, s, e, blk))
+                  emit_dedup_blocks(out, f"4.2 {rel} FT RSN_IE / RSNIE_Len", items)
+
+              for fn, mlen in (("FT_RrbHandler", 100), ("FT_FillFtIeInfo", 160), ("FT_CalculateMIC", 130)):
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      rel = "embedded/common/ft.c"
+                      p = os.path.join(root, rel)
+                      if os.path.isfile(p):
+                          r = find_c_func(read_lines(p), fn, max_lines=mlen, before=2, after=2)
+                          items.append((lbl, rel, r[0], r[1], r[2]) if r else (lbl, rel, 0, 0, None))
+                  emit_dedup_blocks(out, f"4.3 ft.c {fn}", items)
+
+              # [5] M7 ANCHORS (rrm.c)
+              out.append("\n## [5] M7 ANCHORS (rrm.c)")
+              for fn, mlen in (("RRM_PeerNeighborReqAction", 160), ("RRM_PeerBeaconReqSanity", 120)):
+                  items = []
+                  for lbl, (_, root) in tree_map.items():
+                      rel = "embedded/common/rrm.c"
+                      p = os.path.join(root, rel)
+                      if os.path.isfile(p):
+                          r = find_c_func(read_lines(p), fn, max_lines=mlen, before=2, after=2)
+                          items.append((lbl, rel, r[0], r[1], r[2]) if r else (lbl, rel, 0, 0, None))
+                  emit_dedup_blocks(out, f"5.1 rrm.c {fn}", items)
+
+              items = []
+              for lbl, (_, root) in tree_map.items():
+                  rel = "embedded/common/rrm.c"
+                  p = os.path.join(root, rel)
+                  if os.path.isfile(p):
+                      wins = find_pattern_windows(read_lines(p), r'RRM_PeerBeaconReqSanity\s*\(', before=6, after=22, max_hits=3)
+                      for s, e, blk in wins:
+                          items.append((lbl, rel, s, e, blk))
+              emit_dedup_blocks(out, "5.2 rrm.c RRM_PeerBeaconReqAction ssidbuf window", items)
+
+              for lbl in ("h72", "h73", "c73"):
+                  if lbl in tree_map:
+                      hits = search_grep_tree(tree_map[lbl][1], r'ssidbuf\s*\[', subdirs=("embedded",), before=2, after=2, max_hits=15)
+                      out.append(f"\n### 5.3 {lbl} global ssidbuf[ grep")
+                      for rel, s, e, blk in hits:
+                          out.append(f"[{lbl}] {rel} L{s}-L{e}")
+                          out.append(format_numbered(s, blk))
+
+              full_lines = "\n".join(out).splitlines()
+              chunks = []
+              cur = []
+              cur_bytes = 0
+              for line in full_lines:
+                  lb = len((line + "\n").encode("utf-8"))
+                  if cur and cur_bytes + lb > MAX_PART_BYTES:
+                      chunks.append(cur)
+                      cur = [line]
+                      cur_bytes = lb
+                  else:
+                      cur.append(line)
+                      cur_bytes += lb
+              if cur:
+                  chunks.append(cur)
+
+              total = len(chunks)
+              manifest = []
+              for idx, ch in enumerate(chunks, 1):
+                  fname = f"08_m3_m7_anchors_p{idx}of{total}.txt"
+                  fpath = os.path.join(OUT_DIR, fname)
+                  body = "\n".join(ch) + "\n"
+                  h8 = sha8(body)
+                  header = f"=== FILE: {fname} | PART {idx}/{total} | BODY_LINES: {len(ch)} ===\n"
+                  footer = f"=== EOF: {fname} | SHA256_8: {h8} ===\n"
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.write(header + body + footer)
+                  fsize = os.path.getsize(fpath)
+                  manifest.append((fname, fsize, len(ch) + 2, h8))
+
+              batches = []
+              cur_b, cur_sz = [], 0
+              for item in manifest:
+                  if cur_b and (len(cur_b) >= MAX_FILES_PER_BATCH or cur_sz + item[1] > MAX_BATCH_BYTES):
+                      batches.append((cur_b, cur_sz))
+                      cur_b, cur_sz = [item], item[1]
+                  else:
+                      cur_b.append(item)
+                      cur_sz += item[1]
+              if cur_b:
+                  batches.append((cur_b, cur_sz))
+
+              guide = [
+                  "=== 08 M3-M7 ZERO-FUZZ ANCHORS SAFE UPLOAD GUIDE (HARD GUARDRAILS VERIFIED) ===",
+                  "Policy: <= 28 KB/file | <= 95 KB/batch | <= 4 files/batch",
+                  f"Total generated files: {total} | Total upload batches: {len(batches)}",
+                  "",
+              ]
+              for bidx, (bitems, bsz) in enumerate(batches, 1):
+                  guide.append(f"## Batch {bidx} ({len(bitems)} files, {bsz / 1024:.1f} KB total):")
+                  for fn, sz, lcnt, h8 in bitems:
+                      guide.append(f"- {fn:<34s} | {sz / 1024:5.1f} KB | {lcnt:4d} lines | EOF_SHA8={h8}")
+                  guide.append("")
+              guide.append("=== EOF: 00_UPLOAD_GUIDE_08.txt ===")
+              guide_path = os.path.join(OUT_DIR, "00_UPLOAD_GUIDE_08.txt")
+              with open(guide_path, "w", encoding="utf-8") as f:
+                  f.write("\n".join(guide) + "\n")
+              print("\n".join(guide))
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
