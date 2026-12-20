@@ -3501,7 +3501,13 @@ jobs:
           fi
 
           chmod +x "${SCRIPT}"
-          python3 "${SCRIPT}" --out-dir out_15
+          python3 "${SCRIPT}" --out-dir out_15 \
+            --h72 work/patched/hanwckf_7672/mt_wifi \
+            --y72 work/patched/yuzhii0718_7672/mt_wifi \
+            --c72 work/patched/chasey_7672/mt_wifi \
+            --h73 work/patched/hanwckf_7673/mt_wifi \
+            --y73 work/patched/yuzhii0718_7673/mt_wifi \
+            --c73 work/patched/chasey_7673/mt_wifi
           echo "=== out_15 files ==="
           ls -la out_15
           head -n 12 out_15/15_m4b_m6_final_gaps_p1of*.txt
