@@ -2943,441 +2943,197 @@ jobs:
           name: 10_last_micro_anchors_v2
           path: out_10/
       
-      - name: Generate and verify all-6-trees security hardening patches (zero-fuzz)
+      - name: Extract M3 remaining exact anchors (v2)
         shell: bash
         run: |
-          python3 - << 'PYEOF'
-          import os, re, sys, shutil, subprocess, hashlib
+          rm -rf out_10 && mkdir -p out_10
+          python3 - <<'PY'
+          import os, re, hashlib, difflib, pathlib
 
-          TREES = [
-              ("h72", "hanwckf_7672",    "7672", False),
-              ("y72", "yuzhii0718_7672", "7672", False),
-              ("c72", "chasey_7672",     "7672", False),
-              ("h73", "hanwckf_7673",    "7673", False),
-              ("y73", "yuzhii0718_7673", "7673", False),
-              ("c73", "chasey_7673",     "7673", True),
-          ]
+          TREES = ["h72", "y72", "c72", "h73", "y73", "c73"]
+          MARKER = "embedded/security/cmm_wpa.c"
 
-          def find_root(folder):
-              for cand in (
-                  os.path.join("patched", folder, "mt_wifi"),
-                  os.path.join("work", "patched", folder, "mt_wifi"),
-              ):
-                  if os.path.isfile(os.path.join(cand, "embedded/common/ft.c")):
-                      return cand
-              for r, dirs, _ in os.walk("."):
-                  if r.count(os.sep) > 4:
-                      dirs[:] = []
+          def find_tree_roots():
+              roots = {}
+              cwd = pathlib.Path(".").resolve()
+              candidates = []
+              for p in cwd.rglob("cmm_wpa.c"):
+                  s = p.as_posix()
+                  if s.endswith("/" + MARKER):
+                      base = pathlib.Path(s[:-len(MARKER)-1])
+                      candidates.append(base)
+              for t in TREES:
+                  matched = [b for b in candidates if t in b.parts]
+                  if not matched:
+                      raise SystemExit(f"ERROR: Cannot locate tree '{t}' containing {MARKER}. Found: {candidates}")
+                  # Prefer shortest path matching tree name
+                  matched.sort(key=lambda x: len(x.parts))
+                  roots[t] = matched[0]
+              return roots
+
+          roots = find_tree_roots()
+          out = []
+          out.append("# M3 Remaining Exact Anchors (10_last_micro_anchors_v2)\n")
+          for t in TREES:
+              out.append(f"# ROOT {t}: {roots[t]}\n")
+
+          def read_lines(tree, rel):
+              p = roots[tree] / rel
+              if not p.is_file():
+                  return None
+              return p.read_text(encoding="utf-8", errors="replace").splitlines(True)
+
+          def sha8(lines):
+              return hashlib.sha256("".join(lines).encode("utf-8", "replace")).hexdigest()[:8]
+
+          def emit_dedup_blocks(title, rel, extractor):
+              out.append(f"\n## {title}\n")
+              seen = {}
+              for t in TREES:
+                  lines = read_lines(t, rel)
+                  if lines is None:
+                      out.append(f"[MISSING] {t}:{rel}\n")
                       continue
-                  if os.path.basename(r) == "mt_wifi" and folder in r.replace("\\", "/") and os.path.isfile(os.path.join(r, "embedded/common/ft.c")):
-                      return r
-              raise RuntimeError(f"Cannot locate mt_wifi root for {folder}")
-
-          def sub_once(text, pattern, repl, desc, flags=0):
-              matches = list(re.finditer(pattern, text, flags))
-              if len(matches) != 1:
-                  raise RuntimeError(f"[FAIL-FAST] {desc}: expected 1 match, got {len(matches)}")
-              m = matches[0]
-              rep = repl(m) if callable(repl) else repl
-              return text[:m.start()] + rep + text[m.end():]
-
-          def patch_ft_c(text, ver):
-              # 1. [ALL 6] FT_AuthConfirmHandler: remove shadowed UINT16 result; + reject empty RSNIE on non-OPEN BSS
-              text = sub_once(
-                  text,
-                  r"(if\s*\(\s*pFtInfo->RSNIE_Len\s*!=\s*0\s*\)\s*\{\n)[ \t]*UINT16[ \t]+result;\n",
-                  r"\1",
-                  "ft.c: FT_AuthConfirmHandler shadowed UINT16 result",
-              )
-              text = sub_once(
-                  text,
-                  r"(pFtInfoBuf->FtIeInfo\.Len\s*=\s*ft_len;\n\t\t\})(\n\n\t\t/\*\n\t\t\tFT auth-req with no RSN Ie)",
-                  r"\1 else if (!IS_CIPHER_NONE(pSecGroup->PairwiseCipher)) {\n"
-                  r"\t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,\n"
-                  r"\t\t\t\t\"FT auth-confirm missing RSNIE on secured BSS\\n\");\n"
-                  r"\t\t\tresult = MLME_UNSPECIFY_FAIL;\n"
-                  r"\t\t\tbreak;\n"
-                  r"\t\t}\2",
-                  "ft.c: FT_AuthConfirmHandler non-OPEN empty RSNIE bypass",
-              )
-
-              # 2. [ALL 6] FT_AuthConfirmRsnValidation: check pMdIe & pFtIe non-NULL before FT_CalculateMIC
-              text = sub_once(
-                  text,
-                  r"(FT_AuthConfirmRsnValidation\s*\([\s\S]{1,3500}?)"
-                  r"([ \t]+)((\w+)->MdIeInfo\.pMdIe)",
-                  lambda m: (
-                      f"{m.group(1)}"
-                      f"{m.group(2)}if (!{m.group(4)}->MdIeInfo.pMdIe || !{m.group(4)}->FtIeInfo.pFtIe)\n"
-                      f"{m.group(2)}\treturn MLME_UNSPECIFY_FAIL;\n"
-                      f"{m.group(2)}{m.group(3)}"
-                  ),
-                  "ft.c: FT_AuthConfirmRsnValidation pMdIe/pFtIe NULL guard",
-              )
-
-              # 3. [ALL 6] FT_AssocReqHandler: reject FT Reassoc with RSNIE present but FTIE missing
-              text = sub_once(
-                  text,
-                  r"(if\s*\(\s*pPeer_FtInfo->RSNIE_Len\s*!=\s*0\s*\)\s*\{[\s\S]{1,400}?"
-                  r"if\s*\(\s*pPeer_FtInfo->FtIeInfo\.Len\s*>\s*0\s*\)\s*\{[\s\S]{1,600}?"
-                  r"if\s*\(\s*result\s*!=\s*MLME_SUCCESS\s*\)\s*\n[ \t]*return\s+result;\s*\n[ \t]*\})",
-                  lambda m: (
-                      m.group(1) + " else if (isReassoc) {\n"
-                      "\t\t\tMTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FT, DBG_LVL_ERROR,\n"
-                      "\t\t\t\t\"FT reassoc missing FTIE in RSN\\n\");\n"
-                      "\t\t\treturn MLME_UNSPECIFY_FAIL;\n"
-                      "\t\t}"
-                  ),
-                  "ft.c: FT_AssocReqHandler missing FTIE bypass",
-              )
-
-              # 4. [ALL 6] FT_AssocReqRsnValidation: NULL guard on hex_dump(pmkid_ptr) + pMdIe/pFtIe NULL guard
-              text = sub_once(
-                  text,
-                  r'([ \t]+)(hex_dump_with_cat_and_lvl\s*\(\s*"peer pmkid"\s*,\s*pmkid_ptr\s*,[^;]+;)',
-                  lambda m: f"{m.group(1)}if (pmkid_ptr != NULL)\n{m.group(1)}\t{m.group(2)}",
-                  "ft.c: FT_AssocReqRsnValidation pmkid_ptr NULL deref",
-              )
-              text = sub_once(
-                  text,
-                  r"(FT_AssocReqRsnValidation\s*\([\s\S]{1,4500}?)"
-                  r"([ \t]+)((\w+)->MdIeInfo\.pMdIe)",
-                  lambda m: (
-                      f"{m.group(1)}"
-                      f"{m.group(2)}if (!{m.group(4)}->MdIeInfo.pMdIe || !{m.group(4)}->FtIeInfo.pFtIe)\n"
-                      f"{m.group(2)}\treturn MLME_UNSPECIFY_FAIL;\n"
-                      f"{m.group(2)}{m.group(3)}"
-                  ),
-                  "ft.c: FT_AssocReqRsnValidation pMdIe/pFtIe NULL guard",
-              )
-
-              # 5. [7672 ONLY] FT_FillFtIeInfo: RemainLen >= 2, Len == 0, Len+2 > RemainLen, GTK/IGTK/BIGTK/OCI bounds
-              if ver == "7672":
-                  text = sub_once(
-                      text,
-                      r"(BOOLEAN\s+FT_FillFtIeInfo\s*\([\s\S]{1,1800}?)"
-                      r"while\s*\(\s*RemainLen\s*>\s*0\s*\)\s*\{\n"
-                      r"([ \t]*)subEidPtr\s*=\s*\(PFT_OPTION_FIELD\)ptr;\n",
-                      r"\1while (RemainLen >= 2) {\n"
-                      r"\2subEidPtr = (PFT_OPTION_FIELD)ptr;\n"
-                      r"\2if (!subEidPtr->Len || (subEidPtr->Len + 2) > RemainLen)\n"
-                      r"\2\treturn FALSE;\n",
-                      "ft.c(7672): FT_FillFtIeInfo loop bounds",
-                  )
-                  for case_id, field in [
-                      ("FT_GTK",      "GtkSubIE"),
-                      ("FT_IGTK_ID",  "IGtkSubIE"),
-                      ("FT_BIGTK_ID", "BIGtkSubIE"),
-                      ("FT_OCI_ID",   "OCISubIE"),
-                  ]:
-                      text = sub_once(
-                          text,
-                          rf"(case\s+{case_id}:\s*\n[ \t]*if\s*\()subEidPtr->Len\s*>\s*0(\)\s*\{{)",
-                          rf"\1(subEidPtr->Len > 0) && (subEidPtr->Len <= sizeof(pFtIeInfo->{field}))\2",
-                          f"ft.c(7672): FT_FillFtIeInfo {case_id} upper bound",
-                      )
-
-              # 6. [ALL 6] FT_FTIeParse: FtIeLen underflow, RemainLen >= 2 / wrap guard, R1KH_ID length check
-              text = sub_once(
-                  text,
-                  r"(VOID\s+FT_FTIeParse\s*\([\s\S]{1,600}?)"
-                  r"([ \t]*)(RemainLen\s*=\s*FtIeLen\s*-\s*sizeof\(FT_FTIE\);)",
-                  r"\1\2if (FtIeLen < sizeof(FT_FTIE))\n\2\treturn;\n\2\3",
-                  "ft.c: FT_FTIeParse FtIeLen underflow guard",
-              )
-              text = sub_once(
-                  text,
-                  r"(VOID\s+FT_FTIeParse\s*\([\s\S]{1,1200}?)"
-                  r"while\s*\(\s*RemainLen\s*>\s*0\s*\)\s*\{\n"
-                  r"([ \t]*)subEidPtr\s*=\s*\(PFT_OPTION_FIELD\)ptr;\n",
-                  r"\1while (RemainLen >= 2) {\n"
-                  r"\2subEidPtr = (PFT_OPTION_FIELD)ptr;\n"
-                  r"\2if (!subEidPtr->Len || (subEidPtr->Len + 2) > RemainLen)\n"
-                  r"\2\tbreak;\n",
-                  "ft.c: FT_FTIeParse RemainLen wrap guard",
-              )
-              text = sub_once(
-                  text,
-                  r"(if\s*\(\s*subEidPtr->SubElementId\s*==\s*FT_R1KH_ID\s*\)\s*\{\n)"
-                  r"([ \t]*)(RTMPMoveMemory\(pR1KH_Id,\s*subEidPtr->Oct,\s*subEidPtr->Len\);)",
-                  r"\1\2if (subEidPtr->Len == FT_R1KH_ID_LEN)\n\2\t\3",
-                  "ft.c: FT_FTIeParse FT_R1KH_ID buffer overflow",
-              )
-              return text
-
-          def patch_sta_sanity_c(text, ver):
-              if ver == "7672":
-                  text = sub_once(
-                      text,
-                      r"([ \t]*)(if\s*\(\s*pStaCfg->Dot11RCommInfo\.bInMobilityDomain\s*==\s*FALSE\s*\)\s*\{\n)"
-                      r"[ \t]*pStaCfg->MlmeAux\.InitialFTIE_Len\s*=\s*pEid->Len\s*\+\s*2;\n"
-                      r"[ \t]*NdisMoveMemory\(pStaCfg->MlmeAux\.InitialFTIE,\s*\n"
-                      r"[ \t]*pEid,\s*pEid->Len\s*\+\s*2\);\n"
-                      r"[ \t]*\}",
-                      r"\1\2"
-                      r"\1\tif ((pEid->Len + 2) <= sizeof(pStaCfg->MlmeAux.InitialFTIE)) {\n"
-                      r"\1\t\tpStaCfg->MlmeAux.InitialFTIE_Len = pEid->Len + 2;\n"
-                      r"\1\t\tNdisMoveMemory(pStaCfg->MlmeAux.InitialFTIE, pEid, pEid->Len + 2);\n"
-                      r"\1\t} else {\n"
-                      r"\1\t\tpStaCfg->MlmeAux.InitialFTIE_Len = 0;\n"
-                      r"\1\t}\n"
-                      r"\1}",
-                      "sta/sanity.c(7672): InitialFTIE overflow guard",
-                  )
-              else:
-                  text = sub_once(
-                      text,
-                      r"([ \t]*)(if\s*\(\s*pStaCfg->Dot11RCommInfo\.bInMobilityDomain\s*==\s*FALSE\s*\)\s*\{\n)"
-                      r"[ \t]*pStaCfg->MlmeAux\.InitialFTIE_Len\s*=\s*pEid->Len\s*\+\s*2;\n"
-                      r"([ \t]*if\s*\(\(pEid->Len\s*\+\s*2\)\s*<=\s*sizeof\(pStaCfg->MlmeAux\.InitialFTIE\)\))\s*\n"
-                      r"([ \t]*NdisMoveMemory\(pStaCfg->MlmeAux\.InitialFTIE,\s*\n[ \t]*pEid,\s*pEid->Len\s*\+\s*2\);)",
-                      r"\1\2\3 {\n"
-                      r"\1\t\tpStaCfg->MlmeAux.InitialFTIE_Len = pEid->Len + 2;\n"
-                      r"\4\n"
-                      r"\1\t}",
-                      "sta/sanity.c(7673): move InitialFTIE_Len inside bounds check",
-                  )
-              return text
-
-          def patch_cmm_wpa_adhoc_c(text):
-              # 1. [ALL 6] Reject unknown KeyDescVer instead of comparing uninitialized mic stack buffer
-              text = sub_once(
-                  text,
-                  r"(else\s+if\s*\(\s*EapolKeyInfo\.KeyDescVer\s*==\s*KEY_DESC_AES\s*\)\s*\{\s*/\*\s*AES\s*\*/\n"
-                  r"[ \t]*RT_HMAC_SHA1\(p4WayProfile->PTK,\s*LEN_PTK_KCK,\s*\(PUCHAR\)pMsg,\s*eapol_len,\s*digest,\s*SHA1_DIGEST_SIZE\);\n"
-                  r"[ \t]*NdisMoveMemory\(mic,\s*digest,\s*LEN_KEY_DESC_MIC\);\n"
-                  r"([ \t]*)\})",
-                  r"\1 else {\n\2\treturn FALSE;\n\2}",
-                  "cmm_wpa_adhoc.c: uninitialized mic on unknown KeyDescVer",
-              )
-              # 2. [ALL 6] Check Elem->MsgLen before dereferencing pEapol_packet & lower-bound eapol_len
-              text = sub_once(
-                  text,
-                  r"([ \t]*)(pHeader\s*=\s*\(PHEADER_802_11\)Elem->Msg;\n)"
-                  r"([ \t]*)(pEapol_packet\s*=\s*\(PEAPOL_PACKET\)&Elem->Msg\[LENGTH_802_11\s*\+\s*LENGTH_802_1_H\];)",
-                  r"\1if (Elem->MsgLen < (LENGTH_802_11 + LENGTH_802_1_H + sizeof(EAPOL_PACKET))) {\n"
-                  r'\1\tMTWF_LOG(DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR, ("The length of EAPoL packet is too short\\n"));\n'
-                  r"\1\treturn;\n"
-                  r"\1}\n"
-                  r"\1\2\3\4",
-                  "cmm_wpa_adhoc.c: Elem->MsgLen short-frame OOB/underflow guard",
-              )
-              text = sub_once(
-                  text,
-                  r"if\s*\(\s*eapol_len\s*>\s*Elem->MsgLen\s*-\s*LENGTH_802_11\s*-\s*LENGTH_802_1_H\s*\)",
-                  r"if ((eapol_len < sizeof(EAPOL_PACKET)) || (eapol_len > Elem->MsgLen - LENGTH_802_11 - LENGTH_802_1_H))",
-                  "cmm_wpa_adhoc.c: eapol_len lower bound guard",
-              )
-              return text
-
-          def patch_ap_mgmt_assoc_c(text):
-              # 1. [ALL 6] IE_RSNXE 2-byte overflow + UCHAR wrap & IE_SUPP_REG_CLASS 1-byte OOB
-              text = sub_once(
-                  text,
-                  r"(case\s+IE_RSNXE:\n"
-                  r"[ \t]*/\* Copy whole RSNXEIE context \*/\n)"
-                  r"([ \t]*)NdisMoveMemory\(&ie_lists->rsnxe_ie\[0\],\s*eid_ptr,\s*eid_ptr->Len\s*\+\s*2\);\n"
-                  r"[ \t]*ie_lists->rsnxe_ie_len\s*=\s*eid_ptr->Len\s*\+\s*2;\n",
-                  r"\1\2if ((eid_ptr->Len + 2) <= sizeof(ie_lists->rsnxe_ie)) {\n"
-                  r"\2\tNdisMoveMemory(&ie_lists->rsnxe_ie[0], eid_ptr, eid_ptr->Len + 2);\n"
-                  r"\2\tie_lists->rsnxe_ie_len = eid_ptr->Len + 2;\n"
-                  r"\2} else {\n"
-                  r"\2\tie_lists->rsnxe_ie_len = 0;\n"
-                  r"\2}\n",
-                  "ap_mgmt_assoc.c: IE_RSNXE buffer overflow & UCHAR wrap",
-              )
-              text = sub_once(
-                  text,
-                  r"(case\s+IE_SUPP_REG_CLASS:\n)([ \t]*)(ie_lists->current_opclass\s*=\s*eid_ptr->Octet\[0\];)",
-                  r"\1\2if (eid_ptr->Len >= 1)\n\2\t\3",
-                  "ap_mgmt_assoc.c: IE_SUPP_REG_CLASS 1-byte OOB",
-              )
-              # 2. [ALL 6] rsnxe_ie NULL deref before NULL check
-              text = sub_once(
-                  text,
-                  r"([ \t]*os_alloc_mem\(NULL,\s*\(UCHAR\s*\*\*\)&rsnxe_ie,\s*MAX_LEN_OF_RSNXEIE\);\n)"
-                  r"([ \t]*)NdisZeroMemory\(rsnxe_ie,\s*MAX_LEN_OF_RSNXEIE\);\n\n"
-                  r"([ \t]*if\s*\(\s*rsnxe_ie\s*==\s*NULL\s*\)\s*\{[\s\S]{1,350}?goto\s+assoc_check;\n[ \t]*\}\n)",
-                  r"\1\n\3\2NdisZeroMemory(rsnxe_ie, MAX_LEN_OF_RSNXEIE);\n",
-                  "ap_mgmt_assoc.c: rsnxe_ie NULL deref before check",
-              )
-              return text
-
-          def patch_ap_data_c(text, is_c73):
-              # 1. [ALL 6] IGMP_SNOOP_SUPPORT short-packet OOB read (preserves 6-arg vs c73 7-arg signature)
-              if is_c73:
-                  text = sub_once(
-                      text,
-                      r"([ \t]*)PUCHAR\s+pData\s*=\s*NdisEqualMemory\(SNAP_802_1H,\s*pRxBlk->pData,\s*6\)\s*\?\s*\(pRxBlk->pData\s*\+\s*6\)\s*:\s*pRxBlk->pData;\n"
-                      r"[ \t]*PUCHAR\s+pDataEnd\s*=\s*pRxBlk->pData\s*\+\s*pRxBlk->DataSize;\n"
-                      r"[ \t]*UINT16\s+protoType\s*=\s*OS_NTOHS\(\*\(\(UINT16\s*\*\)\(pData\)\)\);\n\n"
-                      r"[ \t]*if\s*\(protoType\s*==\s*ETH_P_IP\)\n"
-                      r"[ \t]*IGMPSnooping\(pAd,\s*pDA,\s*pSA,\s*pData,\s*pDataEnd,\s*pEntry,\s*pRxBlk->wcid\);\n"
-                      r"[ \t]*else\s+if\s*\(protoType\s*==\s*ETH_P_IPV6\)\n"
-                      r"[ \t]*MLDSnooping\(pAd,\s*pDA,\s*pSA,\s*pData,\s*pDataEnd,\s*pEntry,\s*pRxBlk->wcid\);",
-                      r"\1PUCHAR pData = (pRxBlk->DataSize >= 6 && NdisEqualMemory(SNAP_802_1H, pRxBlk->pData, 6)) ? (pRxBlk->pData + 6) : pRxBlk->pData;\n"
-                      r"\1PUCHAR pDataEnd = pRxBlk->pData + pRxBlk->DataSize;\n"
-                      r"\1if ((pData + sizeof(UINT16)) <= pDataEnd) {\n"
-                      r"\1\tUINT16 protoType = OS_NTOHS(*((UINT16 *)(pData)));\n\n"
-                      r"\1\tif (protoType == ETH_P_IP)\n"
-                      r"\1\t\tIGMPSnooping(pAd, pDA, pSA, pData, pDataEnd, pEntry, pRxBlk->wcid);\n"
-                      r"\1\telse if (protoType == ETH_P_IPV6)\n"
-                      r"\1\t\tMLDSnooping(pAd, pDA, pSA, pData, pDataEnd, pEntry, pRxBlk->wcid);\n"
-                      r"\1}",
-                      "ap_data.c(c73): IGMP_SNOOP_SUPPORT short-packet OOB",
-                  )
-              else:
-                  text = sub_once(
-                      text,
-                      r"([ \t]*)PUCHAR\s+pData\s*=\s*NdisEqualMemory\(SNAP_802_1H,\s*pRxBlk->pData,\s*6\)\s*\?\s*\(pRxBlk->pData\s*\+\s*6\)\s*:\s*pRxBlk->pData;\n"
-                      r"[ \t]*UINT16\s+protoType\s*=\s*OS_NTOHS\(\*\(\(UINT16\s*\*\)\(pData\)\)\);\n\n"
-                      r"[ \t]*if\s*\(protoType\s*==\s*ETH_P_IP\)\n"
-                      r"[ \t]*IGMPSnooping\(pAd,\s*pDA,\s*pSA,\s*pData,\s*pEntry,\s*pRxBlk->wcid\);\n"
-                      r"[ \t]*else\s+if\s*\(protoType\s*==\s*ETH_P_IPV6\)\n"
-                      r"[ \t]*MLDSnooping\(pAd,\s*pDA,\s*pSA,\s*pData,\s*pEntry,\s*pRxBlk->wcid\);",
-                      r"\1PUCHAR pData = (pRxBlk->DataSize >= 6 && NdisEqualMemory(SNAP_802_1H, pRxBlk->pData, 6)) ? (pRxBlk->pData + 6) : pRxBlk->pData;\n"
-                      r"\1PUCHAR pDataEnd = pRxBlk->pData + pRxBlk->DataSize;\n"
-                      r"\1if ((pData + sizeof(UINT16)) <= pDataEnd) {\n"
-                      r"\1\tUINT16 protoType = OS_NTOHS(*((UINT16 *)(pData)));\n\n"
-                      r"\1\tif (protoType == ETH_P_IP)\n"
-                      r"\1\t\tIGMPSnooping(pAd, pDA, pSA, pData, pEntry, pRxBlk->wcid);\n"
-                      r"\1\telse if (protoType == ETH_P_IPV6)\n"
-                      r"\1\t\tMLDSnooping(pAd, pDA, pSA, pData, pEntry, pRxBlk->wcid);\n"
-                      r"\1}",
-                      "ap_data.c(non-c73): IGMP_SNOOP_SUPPORT short-packet OOB",
-                  )
-                  # 2. [5 non-c73 trees] ap_ieee_802_3_data_rx NULL packet return + TKIP DataSize<=8 skb leak fix
-                  text = sub_once(
-                      text,
-                      r"(if\s*\(\(pRxBlk->FN\s*==\s*0\)\s*&&\s*\(pFmeCtrl->MoreFrag\s*!=\s*0\)\)\s*\{\n"
-                      r"[ \t]*bFragment\s*=\s*TRUE;\n"
-                      r"([ \t]*)de_fragment_data_pkt\(pAd,\s*pRxBlk\);\n)",
-                      r"\1\2if (!pRxBlk->pRxPacket)\n\2\treturn TRUE;\n",
-                      "ap_data.c(non-c73): ap_ieee_802_3_data_rx defrag NULL return",
-                  )
-                  text = sub_once(
-                      text,
-                      r"(if\s*\(\s*bFragment\s*&&\s*\(pFmeCtrl->Wep\)\s*&&\s*IS_CIPHER_TKIP_Entry\(pEntry\)\s*\)\s*\{\n"
-                      r"[ \t]*if\s*\(\s*pRxBlk->DataSize\s*>\s*8\s*\)\s*\{\n"
-                      r"[ \t]*pRxBlk->DataSize\s*-=\s*8;\n"
-                      r"[ \t]*\}\s*else\s*\{\n"
-                      r"[ \t]*MTWF_DBG\([^;]+;\n)"
-                      r"([ \t]*)return\s+FALSE;",
-                      r"\1\2RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);\n\2return TRUE;",
-                      "ap_data.c(non-c73): TKIP short fragment skb leak",
-                  )
-              return text
-
-          def patch_sta_data_c(text, is_c73):
-              if is_c73:
-                  return text
-              text = sub_once(
-                  text,
-                  r"(if\s*\(\(pRxBlk->FN\s*==\s*0\)\s*&&\s*\(pFmeCtrl->MoreFrag\s*!=\s*0\)\)\s*\{\n"
-                  r"[ \t]*bFragment\s*=\s*TRUE;\n"
-                  r"([ \t]*)de_fragment_data_pkt\(pAd,\s*pRxBlk\);\n)",
-                  r"\1\2if (!pRxBlk->pRxPacket)\n\2\treturn TRUE;\n",
-                  "sta_data.c(non-c73): sta_ieee_802_3_data_rx defrag NULL return",
-              )
-              text = sub_once(
-                  text,
-                  r"(if\s*\(\s*bFragment\s*&&\s*\(pFmeCtrl->Wep\)\s*&&\s*IS_CIPHER_TKIP_Entry\(pEntry\)\s*\)\s*\{\n)"
-                  r"([ \t]*)(pRxBlk->DataSize\s*-=\s*8;)",
-                  r"\1\2if (pRxBlk->DataSize <= 8) {\n"
-                  r"\2\tRELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);\n"
-                  r"\2\treturn TRUE;\n"
-                  r"\2}\n"
-                  r"\2\3",
-                  "sta_data.c(non-c73): TKIP fragment DataSize underflow",
-              )
-              return text
-
-          os.makedirs("out_patches", exist_ok=True)
-          TARGET_FILES = [
-              "embedded/common/ft.c",
-              "embedded/sta/sanity.c",
-              "embedded/security/cmm_wpa_adhoc.c",
-              "embedded/fsm/ap_mgmt_assoc.c",
-              "embedded/ap/ap_data.c",
-              "embedded/sta/sta_data.c",
-          ]
-
-          summary = []
-          for alias, folder, ver, is_c73 in TREES:
-              root = find_root(folder)
-              stage_a = f"_stage/{alias}/a/mt_wifi"
-              stage_b = f"_stage/{alias}/b/mt_wifi"
-              shutil.rmtree(f"_stage/{alias}", ignore_errors=True)
-              for rel in TARGET_FILES:
-                  src = os.path.join(root, rel)
-                  if not os.path.isfile(src):
-                      raise RuntimeError(f"Missing {src}")
-                  dst_a = os.path.join(stage_a, rel)
-                  dst_b = os.path.join(stage_b, rel)
-                  os.makedirs(os.path.dirname(dst_a), exist_ok=True)
-                  os.makedirs(os.path.dirname(dst_b), exist_ok=True)
-                  shutil.copy2(src, dst_a)
-                  with open(src, "r", encoding="utf-8", errors="replace") as f:
-                      content = f.read()
-                  if rel == "embedded/common/ft.c":
-                      new_content = patch_ft_c(content, ver)
-                  elif rel == "embedded/sta/sanity.c":
-                      new_content = patch_sta_sanity_c(content, ver)
-                  elif rel == "embedded/security/cmm_wpa_adhoc.c":
-                      new_content = patch_cmm_wpa_adhoc_c(content)
-                  elif rel == "embedded/fsm/ap_mgmt_assoc.c":
-                      new_content = patch_ap_mgmt_assoc_c(content)
-                  elif rel == "embedded/ap/ap_data.c":
-                      new_content = patch_ap_data_c(content, is_c73)
-                  elif rel == "embedded/sta/sta_data.c":
-                      new_content = patch_sta_data_c(content, is_c73)
-                  with open(dst_b, "w", encoding="utf-8") as f:
-                      f.write(new_content)
-
-              # Generate unified diff with a/mt_wifi/... and b/mt_wifi/...
-              proc = subprocess.run(
-                  ["diff", "-ruN", "a/mt_wifi", "b/mt_wifi"],
-                  cwd=f"_stage/{alias}",
-                  capture_output=True,
-                  text=True,
-              )
-              if proc.returncode not in (0, 1):
-                  raise RuntimeError(f"diff failed for {alias}: {proc.stderr}")
-              # Strip diff command lines & timestamps for clean OpenWrt patch format
-              patch_lines = []
-              for ln in proc.stdout.splitlines(True):
-                  if ln.startswith("diff -ruN "):
+                  res = extractor(lines)
+                  if res is None:
+                      out.append(f"[NO_MATCH] {t}:{rel}\n")
                       continue
-                  if ln.startswith("--- a/mt_wifi/") or ln.startswith("+++ b/mt_wifi/"):
-                      ln = ln.split("\t")[0] + "\n"
-                  patch_lines.append(ln)
-              patch_text = "".join(patch_lines)
-              patch_name = f"042-fix-mt_wifi-security-hardening-{alias}.patch"
-              patch_path = os.path.join("out_patches", patch_name)
-              with open(patch_path, "w", encoding="utf-8") as f:
-                  f.write(patch_text)
+                  s_idx, e_idx = res
+                  chunk = lines[s_idx:e_idx]
+                  h = sha8(chunk)
+                  if h in seen:
+                      ref_t, ref_s, ref_e = seen[h]
+                      out.append(f"[IDENTICAL] {t}:{rel} L{s_idx+1}-L{e_idx} sha8={h} (== {ref_t}:{rel} L{ref_s+1}-L{ref_e}, offset={s_idx-ref_s:+d})\n")
+                  else:
+                      seen[h] = (t, s_idx, e_idx)
+                      out.append(f"[UNIQUE] {t}:{rel} L{s_idx+1}-L{e_idx} sha8={h}\n")
+                      for i, l in enumerate(chunk, s_idx + 1):
+                          out.append(f"{i:5d}: {l}")
 
-              # Strict zero-fuzz dry-run test directly against original patched tree parent
-              tree_parent = os.path.dirname(root)
-              chk = subprocess.run(
-                  ["patch", "-p1", "--dry-run", "--fuzz=0", "-i", os.path.abspath(patch_path)],
-                  cwd=tree_parent,
-                  capture_output=True,
-                  text=True,
-              )
-              if chk.returncode != 0:
-                  raise RuntimeError(f"[ZERO-FUZZ FAILED] {alias}:\n{chk.stdout}\n{chk.stderr}")
-              sha8 = hashlib.sha256(patch_text.encode()).hexdigest()[:8]
-              summary.append(f"PASS {alias:3s} -> {patch_name} | lines={len(patch_lines)} | sha8={sha8}")
+          def extract_func(lines, sig_regex, pre=2, max_lines=260):
+              pat = re.compile(sig_regex)
+              start = None
+              for i, l in enumerate(lines):
+                  if pat.search(l):
+                      start = i
+                      break
+              if start is None:
+                  return None
+              depth = 0
+              opened = False
+              end = min(len(lines), start + max_lines)
+              for j in range(start, end):
+                  for ch in lines[j]:
+                      if ch == "{":
+                          depth += 1
+                          opened = True
+                      elif ch == "}":
+                          depth -= 1
+                  if opened and depth == 0:
+                      end = min(len(lines), j + 2)
+                      break
+              return (max(0, start - pre), end)
 
-          print("\n".join(summary))
-          PYEOF
+          # [M3-P1] Full wpa_rsne_sanity across all 6 trees
+          emit_dedup_blocks(
+              "[M3-P1] wpa_rsne_sanity FULL (all 6 trees)",
+              "embedded/security/cmm_wpa.c",
+              lambda ls: extract_func(ls, r"^BOOLEAN\s+wpa_rsne_sanity\s*\(", pre=2, max_lines=260),
+          )
 
-      - name: Upload verified zero-fuzz patches
+          # [M3-P2] Unified diff of embedded/security/cmm_wpa.c between h73 and c73
+          out.append("\n## [M3-P2] DIFF h73 vs c73 :: embedded/security/cmm_wpa.c (-U 4)\n")
+          h73_wpa = read_lines("h73", "embedded/security/cmm_wpa.c")
+          c73_wpa = read_lines("c73", "embedded/security/cmm_wpa.c")
+          diff_lines = list(difflib.unified_diff(
+              h73_wpa, c73_wpa,
+              fromfile="h73/embedded/security/cmm_wpa.c",
+              tofile="c73/embedded/security/cmm_wpa.c",
+              n=4,
+          ))
+          out.append(f"# diff_lines={len(diff_lines)}\n")
+          out.extend(diff_lines)
+
+          # [M3-P3] WPAConstructEapolMsg & WPABuildPairMsg1 across all 6 trees
+          emit_dedup_blocks(
+              "[M3-P3a] WPAConstructEapolMsg FULL (all 6 trees)",
+              "embedded/security/cmm_wpa.c",
+              lambda ls: extract_func(ls, r"^VOID\s+WPAConstructEapolMsg\s*\(", pre=3, max_lines=220),
+          )
+          emit_dedup_blocks(
+              "[M3-P3b] WPABuildPairMsg1 header + first 90 lines (all 6 trees)",
+              "embedded/security/cmm_wpa.c",
+              lambda ls: (lambda idx: (max(0, idx - 5), min(len(ls), idx + 90)) if idx is not None else None)(
+                  next((i for i, l in enumerate(ls) if re.search(r"^VOID\s+WPABuildPairMsg1\s*\(", l)), None)
+              ),
+          )
+
+          # [M3-P4] Symbol / Macro / Makefile verification across h72, h73, c73
+          out.append("\n## [M3-P4] Symbol & Build Checks (h72, h73, c73)\n")
+          sym_pat = re.compile(
+              r"\b(WDEV_TYPE_GO|IS_AKM_FILS_Entry|sae_authenticated|pmk_cache|"
+              r"is_pmkid_cache_in_sec_config|crypto_memneq|get_random_bytes)\b|crypto/utils\.h|cmm_wpa_adhoc"
+          )
+          for t in ["h72", "h73", "c73"]:
+              out.append(f"\n### [M3-P4] tree={t}\n")
+              base = roots[t]
+              # Check Makefiles / Kconfig + embedded/include + embedded/security
+              hits = []
+              for p in sorted(base.rglob("*")):
+                  if not p.is_file():
+                      continue
+                  rel = p.relative_to(base).as_posix()
+                  if not (
+                      rel.startswith("embedded/include/")
+                      or rel.startswith("embedded/security/")
+                      or "Makefile" in p.name
+                      or "Kconfig" in p.name
+                      or p.name.endswith(".mk")
+                  ):
+                      continue
+                  try:
+                      txt = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                  except Exception:
+                      continue
+                  for ln, line in enumerate(txt, 1):
+                      if sym_pat.search(line):
+                          hits.append(f"  {rel}:{ln}: {line.strip()[:140]}\n")
+              out.append(f"# total_hits={len(hits)}\n")
+              out.extend(hits[:250])
+              if len(hits) > 250:
+                  out.append(f"  ... ({len(hits) - 250} more truncated)\n")
+
+          # Chunk into <=24KB UTF-8 files
+          full = "".join(out)
+          MAX_BYTES = 23500
+          chunks = []
+          cur = []
+          cur_b = 0
+          for line in full.splitlines(True):
+              lb = len(line.encode("utf-8"))
+              if cur and cur_b + lb > MAX_BYTES:
+                  chunks.append("".join(cur))
+                  cur = [line]
+                  cur_b = lb
+              else:
+                  cur.append(line)
+                  cur_b += lb
+          if cur:
+              chunks.append("".join(cur))
+
+          total = len(chunks)
+          for idx, body in enumerate(chunks, 1):
+              fn = f"out_10/10_m3_v2_p{idx}of{total}.txt"
+              header = f"=== FILE: 10_m3_v2_p{idx}of{total}.txt | PART {idx}/{total} | BYTES: {len(body.encode('utf-8'))} ===\n"
+              pathlib.Path(fn).write_text(header + body, encoding="utf-8")
+              print(f"Wrote {fn}")
+          PY
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mt_wifi_security_hardening_patches_all6
-          path: out_patches/
+          name: 11_last_micro_anchors_v2
+          path: out_11/
       
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
