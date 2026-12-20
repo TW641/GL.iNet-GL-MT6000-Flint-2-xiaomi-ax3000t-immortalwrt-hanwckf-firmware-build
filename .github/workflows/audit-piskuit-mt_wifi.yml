@@ -3423,6 +3423,43 @@ jobs:
           path: out_13/
           if-no-files-found: error
       
+      - name: 14) Extract M4B/M5/M6 final gaps
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SCRIPT="${GITHUB_WORKSPACE}/14_m5_m6_final_gaps.py"
+
+          if [ ! -f "${SCRIPT}" ]; then
+            echo "=== Downloading 14_m5_m6_final_gaps.py via GitHub API (${GH_REPO}@${GH_SHA}) ==="
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/${GH_REPO}/contents/14_m5_m6_final_gaps.py?ref=${GH_SHA}" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/${GH_SHA}/14_m5_m6_final_gaps.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/master/14_m5_m6_final_gaps.py" \
+              -o "${SCRIPT}"
+          fi
+
+          chmod +x "${SCRIPT}"
+          python3 "${SCRIPT}"
+          echo "=== out_14 files ==="
+          ls -la out_14
+
+      - name: 14b) Upload M4B/M5/M6 final gaps
+        uses: actions/upload-artifact@v4
+        with:
+          name: 14_m5_m6_final_gaps
+          path: out_14/
+          if-no-files-found: error
+      
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
