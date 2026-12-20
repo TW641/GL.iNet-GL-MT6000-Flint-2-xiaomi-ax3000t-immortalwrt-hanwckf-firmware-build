@@ -3386,6 +3386,43 @@ jobs:
           path: out_12/
           if-no-files-found: error
 
+      - name: 13) Extract M4-M6 remaining boundaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SCRIPT="${GITHUB_WORKSPACE}/13_m4_m6_boundaries.py"
+
+          if [ ! -f "${SCRIPT}" ]; then
+            echo "=== Downloading 13_m4_m6_boundaries.py via GitHub API (${GH_REPO}@${GH_SHA}) ==="
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/${GH_REPO}/contents/13_m4_m6_boundaries.py?ref=${GH_SHA}" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/${GH_SHA}/13_m4_m6_boundaries.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/master/13_m4_m6_boundaries.py" \
+              -o "${SCRIPT}"
+          fi
+
+          chmod +x "${SCRIPT}"
+          python3 "${SCRIPT}"
+          echo "=== out_13 files ==="
+          ls -la out_13
+
+      - name: 13b) Upload M4-M6 remaining boundaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: 13_m4_m6_boundaries
+          path: out_13/
+          if-no-files-found: error
+      
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
