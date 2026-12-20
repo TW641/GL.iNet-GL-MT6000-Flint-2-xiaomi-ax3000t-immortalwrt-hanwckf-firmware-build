@@ -3331,6 +3331,26 @@ jobs:
           path: out_11/
           if-no-files-found: error
       
+      - name: 12) Extract M4-M6 exact anchors (all 6 trees)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf out_12 && mkdir -p out_12
+          SCRIPT="${GITHUB_WORKSPACE}/12_m4_m6_exact_anchors.py"
+          if [[ ! -f "${SCRIPT}" ]]; then
+            echo "ERROR: Script not found at ${SCRIPT}" >&2
+            ls -la "${GITHUB_WORKSPACE}"
+            exit 1
+          fi
+          python3 "${SCRIPT}"
+
+      - name: 12b) Upload M4-M6 exact anchors
+        uses: actions/upload-artifact@v4
+        with:
+          name: 12_m4_m6_exact_anchors
+          path: out_12/
+          if-no-files-found: error
+      
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
