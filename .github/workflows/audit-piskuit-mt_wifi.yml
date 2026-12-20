@@ -2491,35 +2491,58 @@ jobs:
               main()
           PYEOF
 
-      - name: 09 Extract Final M3-M7 Blindspot Anchors (Single File, Zero Noise)
+      - name: Generate 09 Final Blindspot Anchors
         shell: bash
         run: |
-          python3 - <<'PY'
-          import os, re, hashlib, pathlib
+          set -euo pipefail
+          mkdir -p work work/out
+          cat <<'PYEOF_09' > work/gen_09_final_blindspot.py
+          #!/usr/bin/env python3
+          import hashlib, os, pathlib, re, sys
 
-          TREE_SPECS = [
-              ("h72", "patched/hanwckf_7672/mt_wifi"),
-              ("y72", "patched/yuzhii0718_7672/mt_wifi"),
-              ("c72", "patched/chasey_7672/mt_wifi"),
-              ("h73", "patched/hanwckf_7673/mt_wifi"),
-              ("y73", "patched/yuzhii0718_7673/mt_wifi"),
-              ("c73", "patched/chasey_7673/mt_wifi"),
+          TREE_ORDER = [
+              ("h72", "hanwckf_7672/mt_wifi"),
+              ("y72", "yuzhii0718_7672/mt_wifi"),
+              ("c72", "chasey_7672/mt_wifi"),
+              ("h73", "hanwckf_7673/mt_wifi"),
+              ("y73", "yuzhii0718_7673/mt_wifi"),
+              ("c73", "chasey_7673/mt_wifi"),
           ]
 
-          roots = {}
-          for tag, path in TREE_SPECS:
-              if not os.path.isdir(path):
-                  raise SystemExit(f"[FATAL] Missing expected tree root: {path}")
-              roots[tag] = path
+          BASE_CANDIDATES = ["work/patched", "patched"]
+          BASE_DIR = None
+          for cand in BASE_CANDIDATES:
+              if os.path.isdir(os.path.join(cand, TREE_ORDER[0][1])):
+                  BASE_DIR = cand
+                  break
+
+          if BASE_DIR is None:
+              print(f"[FATAL] Could not find mt_wifi trees under {BASE_CANDIDATES}.", file=sys.stderr)
+              print(f"[DEBUG] CWD={os.getcwd()}", file=sys.stderr)
+              for d in (".", "work", "work/patched", "patched"):
+                  if os.path.isdir(d):
+                      print(f"[DEBUG] ls {d}: {sorted(os.listdir(d))[:30]}", file=sys.stderr)
+              sys.exit(1)
+
+          TREES = {}
+          for tag, sub in TREE_ORDER:
+              full = os.path.join(BASE_DIR, sub)
+              if not os.path.isdir(full):
+                  print(f"[FATAL] Missing expected tree root: {full}", file=sys.stderr)
+                  sys.exit(1)
+              TREES[tag] = full
+
+          OUT_DIR = "work/out"
+          os.makedirs(OUT_DIR, exist_ok=True)
 
           out = []
-          out.append("=== 09 FINAL M3-M7 BLINDSPOT ANCHORS (DEDUP-EXACT, ZERO NOISE) ===")
-          out.append("")
-          for tag, path in TREE_SPECS:
-              out.append(f"  TREE: {tag} -> {path}")
+          out.append("=== 09 FINAL M3-M7 BLINDSPOT ANCHORS (DEDUP-EXACT, ALL 6 TREES) ===")
+          out.append(f"BASE_DIR: {BASE_DIR}")
+          for tag, _ in TREE_ORDER:
+              out.append(f"  SELECTED: {tag} -> {TREES[tag]}")
 
           def read_lines(tag, rel):
-              p = os.path.join(roots[tag], rel)
+              p = os.path.join(TREES[tag], rel)
               if not os.path.isfile(p):
                   return None
               with open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -2528,15 +2551,14 @@ jobs:
           def sha8(lines):
               return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:8]
 
-          def emit_grep_dedup(section_title, rel, pattern, before, after, trees=None, max_hits=10):
+          def emit_grep_dedup(title, rel, pattern, before, after, trees=None, max_hits=12):
               if trees is None:
-                  trees = [t for t, _ in TREE_SPECS]
+                  trees = [t for t, _ in TREE_ORDER]
               out.append("")
-              out.append(f"## {section_title}")
+              out.append(f"## {title}")
               out.append(f"TARGET: {rel} | REGEX: {pattern} | CTX: -{before}/+{after}")
               rx = re.compile(pattern)
-              # Collect hit blocks per tree: list of (start_1idx, end_1idx, raw_lines)
-              seen_by_hit_idx = {}
+              seen = {}
               for tag in trees:
                   lines = read_lines(tag, rel)
                   if lines is None:
@@ -2546,7 +2568,6 @@ jobs:
                   if not hits:
                       out.append(f"[NO_MATCH] {tag}:{rel}")
                       continue
-                  # Merge overlapping windows
                   windows = []
                   for idx in hits[:max_hits]:
                       s = max(0, idx - before)
@@ -2559,8 +2580,8 @@ jobs:
                       chunk = lines[s:e]
                       h = sha8(chunk)
                       key = (wi, h)
-                      if key in seen_by_hit_idx:
-                          ref_tag, ref_s, ref_e = seen_by_hit_idx[key]
+                      if key in seen:
+                          ref_tag, ref_s, ref_e = seen[key]
                           off = (s + 1) - ref_s
                           sign = "+" if off >= 0 else ""
                           out.append(
@@ -2568,19 +2589,19 @@ jobs:
                               f"(== {ref_tag}:{rel}#{wi} L{ref_s}-L{ref_e}, offset={sign}{off})"
                           )
                       else:
-                          seen_by_hit_idx[key] = (tag, s + 1, e)
+                          seen[key] = (tag, s + 1, e)
                           out.append(f"[UNIQUE] {tag}:{rel}#{wi} L{s+1}-L{e} sha8={h}")
                           for ln in range(s, e):
                               out.append(f"{ln+1:5d}: {lines[ln]}")
 
-          def emit_dir_grep(section_title, subdir, pattern, before, after, trees=("h72", "h73", "c73"), max_hits=6):
+          def emit_dir_grep(title, subdir, pattern, before, after, trees=("h72", "h73", "c73"), max_hits=6):
               out.append("")
-              out.append(f"## {section_title}")
+              out.append(f"## {title}")
               out.append(f"DIR: {subdir} | REGEX: {pattern} | CTX: -{before}/+{after}")
               rx = re.compile(pattern)
               seen = {}
               for tag in trees:
-                  base = os.path.join(roots[tag], subdir)
+                  base = os.path.join(TREES[tag], subdir)
                   if not os.path.isdir(base):
                       out.append(f"[MISSING_DIR] {tag}:{subdir}")
                       continue
@@ -2588,7 +2609,7 @@ jobs:
                   for p in sorted(pathlib.Path(base).rglob("*")):
                       if not p.is_file() or p.suffix not in (".c", ".h"):
                           continue
-                      rel = str(p.relative_to(roots[tag]))
+                      rel = p.relative_to(TREES[tag]).as_posix()
                       lines = read_lines(tag, rel)
                       if not lines:
                           continue
@@ -2630,28 +2651,38 @@ jobs:
           emit_grep_dedup("[M3.3] cmm_wpa.c :: WPABuildPairMsg1 pHandshake4Way anchor",
                           "embedded/security/cmm_wpa.c",
                           r"pHandshake4Way\s*=\s*&pSecConfig->Handshake;", 10, 10)
-          emit_grep_dedup("[M3.4] cmm_wpa_adhoc.c :: eapol_len & CalculateMIC",
+          emit_grep_dedup("[M3.4] cmm_wpa.c :: WPAConstructEapolMsg header anchor",
+                          "embedded/security/cmm_wpa.c",
+                          r"^VOID\s+WPAConstructEapolMsg\s*\(", 15, 10)
+          emit_grep_dedup("[M3.5] cmm_wpa_adhoc.c :: eapol_len & CalculateMIC",
                           "embedded/security/cmm_wpa_adhoc.c",
                           r"eapol_len\s*=|WPACalculateMIC\(|CalculateMIC\(", 12, 22)
 
           # === [M4] Remaining Anchors ===
           emit_dir_grep("[M4.1] CONVERT_TO_802_3 macro definition",
                         "embedded/include",
-                        r"#\s*define\s+CONVERT_TO_802_3\b", 2, 40)
+                        r"#\s*define\s+CONVERT_TO_802_3\b", 2, 45)
           emit_grep_dedup("[M4.2] ap_data.c :: rtmp_chk_tkip_mic to function tail",
                           "embedded/ap/ap_data.c",
-                          r"rtmp_chk_tkip_mic\s*\(", 10, 65)
+                          r"rtmp_chk_tkip_mic\s*\(", 10, 70)
           emit_grep_dedup("[M4.3] sta_data.c :: rtmp_chk_tkip_mic to function tail",
                           "embedded/sta/sta_data.c",
-                          r"rtmp_chk_tkip_mic\s*\(", 10, 55)
+                          r"rtmp_chk_tkip_mic\s*\(", 10, 60)
 
           # === [M5] Remaining Anchors ===
           emit_grep_dedup("[M5.1] ap_mgmt_assoc.c :: rsnxe_ie copy sites",
                           "embedded/fsm/ap_mgmt_assoc.c",
-                          r"rsnxe_ie", 5, 12)
+                          r"rsnxe_ie", 8, 12)
           emit_grep_dedup("[M5.2] mgmt_entrytb.c :: MacTableDeleteEntry SAE cleanup",
                           "embedded/mgmt/mgmt_entrytb.c",
                           r"sae_instance|set_sae_instance_removable|sae_authenticated|SaeCfg", 8, 10)
+          emit_grep_dedup("[M5.3] ap_mgmt_assoc.c :: c73 restore_assoc rollback full blocks",
+                          "embedded/fsm/ap_mgmt_assoc.c",
+                          r"restore_assoc", 5, 45, trees=("c73",))
+          emit_grep_dedup("[M5.4] ap_mgmt_assoc.c :: APBuildAssociation prev/rollback anchors",
+                          "embedded/fsm/ap_mgmt_assoc.c",
+                          r"IE_LISTS \*ie_list = NULL;|since sta has been left|SEC_ASIC_REMOVE_PAIRWISE_KEY|LABEL_ERR:",
+                          6, 12)
 
           # === [M6] Critical Missing Windows ===
           emit_grep_dedup("[M6.1] ft.c :: FT_AuthReqHandler RSN/OPEN else branch",
@@ -2659,7 +2690,7 @@ jobs:
                           r"FT_AuthReqRsnValidation\s*\(", 10, 48)
           emit_grep_dedup("[M6.2] ft.c :: FT_AuthConfirmHandler shadowed result block",
                           "embedded/common/ft.c",
-                          r"FT_AuthConfirmRsnValidation\s*\(", 18, 42)
+                          r"FT_AuthConfirmRsnValidation\s*\(", 18, 45)
           emit_grep_dedup("[M6.3] ft.c :: FT_AssocReqHandler shadowed result block",
                           "embedded/common/ft.c",
                           r"FT_AssocReqRsnValidation\s*\(", 16, 45)
@@ -2667,27 +2698,69 @@ jobs:
                         "embedded",
                         r"^(?:NDIS_STATUS|VOID|INT)\s+Mlme(?:Allocate|Free)Memory\s*\(|#\s*define\s+Mlme(?:Allocate|Free)Memory\b",
                         2, 22)
+          emit_dir_grep("[M6.5] FT_FillFtIeInfo function definition",
+                        "embedded/common",
+                        r"^(?:BOOLEAN|VOID|INT)\s+FT_FillFtIeInfo\s*\(",
+                        2, 45)
 
-          body_text = "\n".join(out) + "\n"
-          digest = hashlib.sha256(body_text.encode("utf-8")).hexdigest()[:8]
-          final_text = (
-              f"=== FILE: 09_final_blindspot_anchors.txt | PART 1/1 | BODY_LINES: {len(out)} ===\n"
-              f"{body_text}"
-              f"=== EOF: 09_final_blindspot_anchors.txt | SHA256_8: {digest} ===\n"
-          )
+          # Auto-split into <= 24 KB chunks for safe upload (single file if small)
+          MAX_BYTES = 24000
+          chunks = []
+          cur = []
+          cur_b = 0
+          for line in out:
+              lb = len((line + "\n").encode("utf-8"))
+              if cur and (cur_b + lb > MAX_BYTES):
+                  chunks.append(cur)
+                  cur = [line]
+                  cur_b = lb
+              else:
+                  cur.append(line)
+                  cur_b += lb
+          if cur:
+              chunks.append(cur)
 
-          out_path = "09_final_blindspot_anchors.txt"
-          with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-              f.write(final_text)
+          total_parts = len(chunks)
+          guide = []
+          guide.append(f"09 Final Blindspot Anchors: {total_parts} file(s), total_body_lines={len(out)}")
+          guide.append("")
 
-          print(f"[OK] Wrote {out_path}: {len(out)+2} lines, {len(final_text.encode('utf-8'))} bytes, SHA256_8={digest}")
-          PY
+          for idx, body_lines in enumerate(chunks, 1):
+              if total_parts == 1:
+                  fname = "09_final_blindspot_anchors.txt"
+              else:
+                  fname = f"09_final_blindspot_anchors_p{idx}of{total_parts}.txt"
+              body_text = "\n".join(body_lines) + "\n"
+              digest = hashlib.sha256(body_text.encode("utf-8")).hexdigest()[:8]
+              full_text = (
+                  f"=== FILE: {fname} | PART {idx}/{total_parts} | BODY_LINES: {len(body_lines)} ===\n"
+                  f"{body_text}"
+                  f"=== EOF: {fname} | SHA256_8: {digest} ===\n"
+              )
+              fpath = os.path.join(OUT_DIR, fname)
+              with open(fpath, "w", encoding="utf-8", newline="\n") as f:
+                  f.write(full_text)
+              size_b = len(full_text.encode("utf-8"))
+              guide.append(f"  - {fname} | bytes={size_b} | BODY_LINES={len(body_lines)} | EOF_SHA8={digest}")
+
+          guide_path = os.path.join(OUT_DIR, "00_UPLOAD_GUIDE_09.txt")
+          with open(guide_path, "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(guide) + "\n")
+
+          print("\n".join(guide))
+          PYEOF_09
+          python3 work/gen_09_final_blindspot.py
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f work/out/00_UPLOAD_GUIDE_09.txt ]; then
+            { echo "### 09 Final Blindspot Anchors Upload Guide"; echo '```text'; cat work/out/00_UPLOAD_GUIDE_09.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload 09 Final Blindspot Anchors
         uses: actions/upload-artifact@v4
         with:
           name: 09_final_blindspot_anchors
-          path: 09_final_blindspot_anchors.txt
+          path: |
+            work/out/09_final_blindspot_anchors*.txt
+            work/out/00_UPLOAD_GUIDE_09.txt
           retention-days: 7
       
       - name: Upload Post-Patch 6-Tree Audit Artifacts
