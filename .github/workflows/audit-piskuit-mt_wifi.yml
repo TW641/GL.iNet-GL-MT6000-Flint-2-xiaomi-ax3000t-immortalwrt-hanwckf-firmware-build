@@ -3460,6 +3460,59 @@ jobs:
           path: out_14/
           if-no-files-found: error
       
+      - name: 15) Extract M4B/M6 final gaps
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SCRIPT="${GITHUB_WORKSPACE}/15_m4b_m6_final_gaps.py"
+
+          if [ ! -f "${SCRIPT}" ] && [ -f "${GITHUB_WORKSPACE}/scripts/15_m4b_m6_final_gaps.py" ]; then
+            SCRIPT="${GITHUB_WORKSPACE}/scripts/15_m4b_m6_final_gaps.py"
+          fi
+
+          if [ ! -f "${SCRIPT}" ]; then
+            echo "=== Downloading 15_m4b_m6_final_gaps.py via GitHub API (${GH_REPO}@${GH_SHA}) ==="
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/${GH_REPO}/contents/15_m4b_m6_final_gaps.py?ref=${GH_SHA}" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/${GH_REPO}/contents/scripts/15_m4b_m6_final_gaps.py?ref=${GH_SHA}" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/${GH_SHA}/15_m4b_m6_final_gaps.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/${GH_SHA}/scripts/15_m4b_m6_final_gaps.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/master/15_m4b_m6_final_gaps.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/master/scripts/15_m4b_m6_final_gaps.py" \
+              -o "${SCRIPT}"
+          fi
+
+          chmod +x "${SCRIPT}"
+          python3 "${SCRIPT}" --out-dir out_15
+          echo "=== out_15 files ==="
+          ls -la out_15
+          head -n 12 out_15/15_m4b_m6_final_gaps_p1of*.txt
+
+      - name: 15b) Upload M4B/M6 final gaps
+        uses: actions/upload-artifact@v4
+        with:
+          name: 15_m4b_m6_final_gaps
+          path: out_15/
+          if-no-files-found: error
+      
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
