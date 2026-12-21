@@ -3687,6 +3687,61 @@ jobs:
           path: out_18/
           if-no-files-found: error
       
+      - name: 19) Extract M5 final anchors
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SCRIPT="${GITHUB_WORKSPACE}/19_m5_final_anchors.py"
+          if [ ! -f "${SCRIPT}" ] && [ -f "${GITHUB_WORKSPACE}/scripts/19_m5_final_anchors.py" ]; then
+            SCRIPT="${GITHUB_WORKSPACE}/scripts/19_m5_final_anchors.py"
+          fi
+          if [ ! -f "${SCRIPT}" ]; then
+            echo "=== Downloading 19_m5_final_anchors.py via GitHub API (${GH_REPO}@${GH_SHA}) ==="
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/${GH_REPO}/contents/19_m5_final_anchors.py?ref=${GH_SHA}" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/${GH_REPO}/contents/scripts/19_m5_final_anchors.py?ref=${GH_SHA}" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/${GH_SHA}/19_m5_final_anchors.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/${GH_SHA}/scripts/19_m5_final_anchors.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/master/19_m5_final_anchors.py" \
+              -o "${SCRIPT}" \
+            || curl -fsSL \
+              "https://raw.githubusercontent.com/${GH_REPO}/master/scripts/19_m5_final_anchors.py" \
+              -o "${SCRIPT}"
+          fi
+          chmod +x "${SCRIPT}"
+          python3 "${SCRIPT}" --out-dir out_19 \
+            --h72 work/patched/hanwckf_7672/mt_wifi \
+            --y72 work/patched/yuzhii0718_7672/mt_wifi \
+            --c72 work/patched/chasey_7672/mt_wifi \
+            --h73 work/patched/hanwckf_7673/mt_wifi \
+            --y73 work/patched/yuzhii0718_7673/mt_wifi \
+            --c73 work/patched/chasey_7673/mt_wifi
+          echo "=== out_19 files ==="
+          ls -la out_19
+          head -n 12 out_19/19_m5_final_anchors_p1of*.txt
+      - name: 19b) Upload M5 final anchors
+        uses: actions/upload-artifact@v4
+        with:
+          name: 19_m5_final_anchors
+          path: out_19/
+          if-no-files-found: error
+      
       - name: Upload Post-Patch 6-Tree Audit Artifacts
         uses: actions/upload-artifact@v4
         with:
