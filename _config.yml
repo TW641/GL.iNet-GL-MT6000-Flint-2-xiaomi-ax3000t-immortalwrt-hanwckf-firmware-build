@@ -8,8 +8,8 @@ software_name: "TW641 GL.iNet GL-MT6000 (Flint 2) ImmortalWrt Cloud-Build Pipeli
 operating_system: "ImmortalWrt / OpenWrt (Linux 5.4 & 6.12, ARM64 MT7986)"
 github_btn_title: "前往 GitHub 檢視 GL-MT6000 自動化編譯架構與驗證紀錄"
 url: "https://tw641.github.io"
-baseurl: "/GL.iNet-GL-MT6000-Flint-2-xiaomi-ax3000t-immortalwrt-hanwckf-firmware-build"
-github_url: "https://github.com/TW641/GL.iNet-GL-MT6000-Flint-2-xiaomi-ax3000t-immortalwrt-hanwckf-firmware-build"
+baseurl: "/GL.iNet-GL-MT6000-Flint-2-ImmortalWrt-Builder"
+github_url: "https://github.com/TW641/GL.iNet-GL-MT6000-Flint-2-ImmortalWrt-Builder"
 
 markdown: kramdown
 kramdown:
